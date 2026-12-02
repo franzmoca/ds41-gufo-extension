@@ -5,6 +5,21 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Dependencies
+
+* **Gufo:** pinned to `f816a9bf` (extension API 0.3.64). The vision encoder now
+  hashes its GGUF identity through `<gufo/ext/sha256.hpp>` instead of OpenSSL,
+  matching upstream Gufo's removal of OpenSSL.
+
+### Performance
+
+* **decode:** fused decode `hc_expand`/`hc_expand_sum` with the following
+  `hc_collapse_norm` and fused the BF16 router matvec with top-k routing
+  ([E141](docs/models/deepseek-v4.1-flash/EXPERIMENTS.md#e141--fused-decode-hc-expandcollapse-norm-and-bf16-routerroute-retained)),
+  removing ~117 dependent kernel launches per step with bit-identical outputs
+  (streamed `UD-IQ2_XXS` AR greedy +0.32% to +0.55%, DSpark greedy +0.05% to
+  +1.56%).
+
 ### Build
 
 * **kernels:** the extension now builds with upstream clang, as in ROCm

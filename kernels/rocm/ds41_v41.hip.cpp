@@ -3899,3 +3899,244 @@ extern "C" int ds41_v41_argmax_bias(const float* x, const float* bias, uint32_t 
   argmax_bias_kernel<<<1, 1024>>>(x, bias, n, tokens, index);
   return launch_ok("argmax");
 }
+
+namespace {
+
+/* Fused decode hc_expand (+ optional MoE sum) and next half's hc_collapse_norm.
+ * Computes the exact same per-stream expanded values as hc_expand_kernel /
+ * hc_expand_sum_kernel, stores them to `out`, and immediately folds them into
+ * the RMSNorm collapse without reading `out` back from memory. */
+template <bool kSum>
+__global__ void __launch_bounds__(kCollapseThreads)
+    hc_expand_collapse_norm_kernel(const float* x, const float* extra, uint32_t rows, const float* residual,
+                                   const float* post, const float* comb, float* out, const float* pre,
+                                   const float* norm_w, float* xn, uint32_t dim, float eps) {
+  const uint64_t t = blockIdx.x;
+  const float* rt = residual + t * 4 * dim;
+  const float* ct = comb + t * 16;
+  float* ot = out + t * 4 * dim;
+  float post_t[4], pre_t[4], comb_t[16];
+#pragma unroll
+  for (uint32_t b = 0; b < 4; b++) {
+    post_t[b] = post[t * 4 + b];
+    pre_t[b] = pre[t * 4 + b];
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < 16; k++) comb_t[k] = ct[k];
+  float v[kCollapsePer];
+  float ss = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < kCollapsePer; j++) {
+    const uint32_t i = threadIdx.x + j * kCollapseThreads;
+    float cacc = 0.0f;
+    if (i < dim) {
+      float yt;
+      if constexpr (kSum) {
+        yt = extra ? extra[t * dim + i] : 0.0f;
+        for (uint32_t r = 0; r < rows; r++) yt += x[(t * rows + r) * dim + i];
+      } else {
+        yt = x[t * dim + i];
+      }
+      float r0 = rt[i];
+      float r1 = rt[(uint64_t)dim + i];
+      float r2 = rt[(uint64_t)2 * dim + i];
+      float r3 = rt[(uint64_t)3 * dim + i];
+      {
+#pragma clang fp reassociate(off)
+#pragma unroll
+        for (uint32_t b = 0; b < 4; b++) {
+          float acc = post_t[b] * yt;
+          acc = __builtin_fmaf(comb_t[0 * 4 + b], r0, acc);
+          acc = __builtin_fmaf(comb_t[1 * 4 + b], r1, acc);
+          acc = __builtin_fmaf(comb_t[2 * 4 + b], r2, acc);
+          acc = __builtin_fmaf(comb_t[3 * 4 + b], r3, acc);
+          ot[(uint64_t)b * dim + i] = acc;
+          cacc = __builtin_fmaf(pre_t[b], acc, cacc);
+        }
+      }
+    }
+    v[j] = cacc;
+    ss += cacc * cacc;
+  }
+  const float scale = rsqrtf(block_sum(ss) / (float)dim + eps);
+#pragma unroll
+  for (uint32_t j = 0; j < kCollapsePer; j++) {
+    const uint32_t i = threadIdx.x + j * kCollapseThreads;
+    if (i < dim) xn[t * dim + i] = norm_w[i] * (v[j] * scale);
+  }
+}
+
+__device__ uint32_t g_router_done[DS41_V41_ROUTER_FUSED_MAX_TOKENS];
+
+/* Fused decode BF16 router matvec + top-k route: each wave computes one expert
+ * row with matmul_bf16_vec8_kernel's exact loop; the last block of each token
+ * runs route_kernel's exact top-k over the completed logits row. */
+__global__ void __launch_bounds__(kRouteMaxExperts)
+    router_bf16_route_kernel(const uint16_t* w, const float* x, float* all_logits, const float* bias, int32_t* all_ids,
+                             float* all_weights, uint32_t n_experts, uint32_t dim, uint32_t k, float route_scale) {
+  const uint32_t t = blockIdx.y;
+  const uint32_t waves = blockDim.x / warpSize;
+  const uint32_t wave = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row = blockIdx.x * waves + wave;
+  if (row < n_experts) {
+    const uint4* r = reinterpret_cast<const uint4*>(w + (uint64_t)row * dim);
+    const float4* xt = reinterpret_cast<const float4*>(x + (uint64_t)t * dim);
+    float acc = 0.0f;
+#pragma unroll 4
+    for (uint32_t i = lane; i < dim / 8; i += warpSize) {
+      const uint4 packed = r[i];
+      const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+      float wv[8];
+#pragma unroll
+      for (uint32_t e = 0; e < 4; e++) {
+        wv[2 * e] = __uint_as_float(words[e] << 16);
+        wv[2 * e + 1] = __uint_as_float(words[e] & 0xffff0000u);
+      }
+      const float4 a = xt[2 * i], b = xt[2 * i + 1];
+      acc += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w + wv[4] * b.x + wv[5] * b.y + wv[6] * b.z +
+             wv[7] * b.w;
+    }
+    for (int o = warpSize / 2; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
+    if (lane == 0) all_logits[(uint64_t)t * n_experts + row] = acc;
+  }
+  __syncthreads();
+  __shared__ bool last;
+  if (threadIdx.x == 0) {
+    __threadfence();
+    last = atomicAdd(&g_router_done[t], 1u) == gridDim.x - 1u;
+  }
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (threadIdx.x == 0) g_router_done[t] = 0u;
+
+  __shared__ float cand_v[kRouteWaves][kRouteMaxK];
+  __shared__ float cand_s[kRouteWaves][kRouteMaxK];
+  __shared__ uint32_t cand_i[kRouteWaves][kRouteMaxK];
+  float* logits = all_logits + (uint64_t)t * n_experts;
+  int32_t* ids = all_ids + (uint64_t)t * k;
+  float* weights = all_weights + (uint64_t)t * k;
+  const uint32_t e = threadIdx.x;
+  float score = 0.0f, choice = -INFINITY;
+  uint32_t idx = 0xffffffffu;
+  if (e < n_experts) {
+    const float lx = __hip_atomic_load(&logits[e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const float softplus = lx > 20.0f ? lx : log1pf(expf(lx));
+    score = sqrtf(softplus);
+    choice = score + bias[e];
+    idx = e;
+  }
+  for (uint32_t s = 0; s < k; s++) {
+    float v = choice;
+    uint32_t at = idx;
+    for (int o = warpSize / 2; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(v, o);
+      const uint32_t oa = __shfl_xor(at, o);
+      if (route_better(ov, oa, v, at)) {
+        v = ov;
+        at = oa;
+      }
+    }
+    const float sc = __shfl(score, at % warpSize);
+    if (lane == 0) {
+      cand_v[wave][s] = v;
+      cand_i[wave][s] = at;
+      cand_s[wave][s] = sc;
+    }
+    if (idx == at) {
+      choice = -INFINITY;
+      idx = 0xffffffffu;
+    }
+  }
+  __syncthreads();
+  if (wave != 0) return;
+  constexpr uint32_t kPer = kRouteWaves * kRouteMaxK / 32;
+  const uint32_t n_cand = waves * k;
+  float cv[kPer], cs[kPer];
+  uint32_t ci[kPer];
+#pragma unroll
+  for (uint32_t j = 0; j < kPer; j++) {
+    const uint32_t q = lane + 32 * j;
+    cv[j] = -INFINITY;
+    ci[j] = 0xffffffffu;
+    cs[j] = 0.0f;
+    if (q < n_cand) {
+      cv[j] = cand_v[q / k][q % k];
+      ci[j] = cand_i[q / k][q % k];
+      cs[j] = cand_s[q / k][q % k];
+    }
+  }
+  float picked[kRouteMaxK];
+  for (uint32_t s = 0; s < k; s++) {
+    float v = -INFINITY, sc = 0.0f;
+    uint32_t at = 0xffffffffu;
+#pragma unroll
+    for (uint32_t j = 0; j < kPer; j++)
+      if (route_better(cv[j], ci[j], v, at)) {
+        v = cv[j];
+        at = ci[j];
+        sc = cs[j];
+      }
+    for (int o = warpSize / 2; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(v, o);
+      const uint32_t oa = __shfl_xor(at, o);
+      const float os = __shfl_xor(sc, o);
+      if (route_better(ov, oa, v, at)) {
+        v = ov;
+        at = oa;
+        sc = os;
+      }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < kPer; j++)
+      if (ci[j] == at) {
+        cv[j] = -INFINITY;
+        ci[j] = 0xffffffffu;
+      }
+    picked[s] = sc;
+    if (lane == 0) ids[s] = (int32_t)at;
+  }
+  if (lane == 0) {
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) sum += picked[s];
+    for (uint32_t s = 0; s < k; s++) weights[s] = picked[s] / (sum + 1.0e-20f) * route_scale;
+  }
+}
+
+}  // namespace
+
+extern "C" int ds41_v41_hc_expand_collapse_norm(const float* y, const float* residual, const float* post,
+                                                const float* comb, float* out, const float* pre, const float* norm_w,
+                                                float* xn, uint32_t hc, uint32_t dim, float eps, uint32_t n) {
+  if (hc != 4 || dim > kCollapseThreads * kCollapsePer) return 1;
+  if (n == 0) return 0;
+  hc_expand_collapse_norm_kernel<false><<<n, kCollapseThreads>>>(y, nullptr, 0, residual, post, comb, out, pre, norm_w,
+                                                                 xn, dim, eps);
+  return launch_ok("hc expand collapse norm");
+}
+
+extern "C" int ds41_v41_hc_expand_sum_collapse_norm(const float* x, const float* extra, uint32_t rows,
+                                                    const float* residual, const float* post, const float* comb,
+                                                    float* out, const float* pre, const float* norm_w, float* xn,
+                                                    uint32_t hc, uint32_t dim, float eps, uint32_t n) {
+  if (hc != 4 || dim > kCollapseThreads * kCollapsePer) return 1;
+  if (n == 0) return 0;
+  hc_expand_collapse_norm_kernel<true><<<n, kCollapseThreads>>>(x, extra, rows, residual, post, comb, out, pre, norm_w,
+                                                                xn, dim, eps);
+  return launch_ok("hc expand sum collapse norm");
+}
+
+extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x, float* logits, const float* bias,
+                                          int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
+                                          float route_scale, uint32_t n) {
+  if (n == 0) return 0;
+  if (n > DS41_V41_ROUTER_FUSED_MAX_TOKENS || n_experts == 0 || n_experts > kRouteMaxExperts || k == 0 ||
+      k > kRouteMaxK || (dim % 8) != 0)
+    return 1;
+  const uint32_t threads = (n_experts + 31u) / 32u * 32u;
+  const uint32_t waves = threads / 32u;
+  const dim3 grid((n_experts + waves - 1u) / waves, n);
+  router_bf16_route_kernel<<<grid, threads>>>(w, x, logits, bias, ids, weights, n_experts, dim, k, route_scale);
+  return launch_ok("router bf16 route");
+}

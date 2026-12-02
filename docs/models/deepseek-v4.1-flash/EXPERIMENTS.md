@@ -173,6 +173,8 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E137](#e137--lazy-logits-download-persistent-engram-pool-and-drafter-pass-cleanups-retained) | host / drafter | retained | Deferred logits D2H downloads and added 1-row device argmax across single- and multi-session decode (materializing lazily only for host fallback, snapshots, logprobs or cache capture), replaced per-step `std::async`/`std::thread` Engram spawns with a persistent FIFO worker pool, added `ds41_v41_init_hc` to replace 4× `copy_rows` + `one_hot` upload, and cleaned up the DSpark drafter (`q_a`+`kv` `gemv_pair`, side-stream `hc_mix`, coalesced pinned staging). AR greedy ABBA: 57.17/57.10 → 56.95/56.92 s (−0.35%, −0.20 ms/tok); traced drafter pass 7.93 → 7.79 ms; DSpark agent/greedy within cache/policy noise, identical replies; 2-session `conversation`/`batch`/`logprobs`/`cache` suites pass. |
 | [E138](#e138--split-decode-attention-10-splits-to-halve-attn_partial-writeback-retained) | decode kernels | retained | Reduced `kAttnSplits` from 20 to 10 (pure FP32, `4 × 10 = 40` blocks matching Strix Halo's 40 CUs), halving `attn_partial` writeback (`2.64 → 1.32 MB/row`, freeing 21.1 MiB scratch) while keeping DSpark == AR bit-identical and passing `deepseek41flash.attention` at `1e-5` unchanged. 3K decode-path quality gate: PPL 7.159 → 7.123 (`mean_dnll = −0.0050 ± 0.0045`, top-1 0.5695 → 0.5709; FP16 partials rejected after `pos=0` outlier drift). Coding-agent replay ABBA: 19/20 matched-reply requests faster (−2.2%), `routes` wait 7.04 → 6.89 ms/tok; AR greedy 57.23/56.97 → 55.78/55.49 s (−2.6%); 16-row `attn + 28.8 MB` bench −12.5 ms/cycle. |
 | [E139](#e139--dspark-q2_s64-screening-head-mall-resident-q4-markov-rerank-and-monotonic-width-policy-retained) | DSpark/speculation | retained | Replaced the DSpark drafter's full-vocab `Q6_K` output head (`2.56 ms`) and `5×` FP16 Markov `W2` (`1.51 ms`) with a draft-only `Q2_S64` screening head (`v_dot2_f32_f16`, `0.92 ms` at `n=5`, `1.40 ms` at `n=10`) + MALL-resident `Q4_M256` Markov `W2` (`18.6` vs `66.2 MB`, freeing `47.6 MiB`) + exact target-head top-128 rerank (`0.38 ms` ×5; combined head+Markov `4.07 → 1.30 ms`, `3.12×` faster; net drafter `+0.13 GiB`), cached the constant noise embedding, and replaced the additive `cycle_ms[w]` update with a separated proportional clamped `verify_ms[w]` update + `8.0 ms` monotonic per-row floor to prevent cold-miss width-5 lock. Greedy ABBA (24 short/long prompts + 2-way, 104/104 SHA-256 identical): `28.33 → 29.51 tok/s` (+4.18%, 22/24 faster; long 35K–56K `+6.54%` to `+8.01%`), 2-way `26.69 → 28.93 agg tok/s` (+8.36%). Sampled 53-request Pi coding-agent replay ABBA: `39.02 → 40.29 tok/s` (+3.26%; `49.37 → 50.17 tok/s`, +1.63% on 31/53 identical replies, 53/53 self-deterministic). |
+| [E140](#e140--side-stream-mall-decode-weight-prefetch-and-dlc-expert-reads-rejected) | decode kernels | rejected | Ported upstream Inkling 2 / Qwen3.8 Flash-Next's side-stream MALL decode weight prefetch (`8` blocks touching up to `20 MiB` of `attn_output_a` before attention and `attn_q_a` + `attn_kv` + `12 MiB` of `attn_q_b` during MoE) paired with `raw_buffer_load` `DLC` (`kDlc = 4`) routed expert reads in `ds41_expert_gemv.hip.cpp`. Bit-exact (`15/15` tests, 12/12 SHA-256 identical replies), but AR greedy ABBA regressed across all workloads: chat `17.77 → 16.69` (−6.05%), code `19.15 → 18.14` (−5.32%), long `17.02 → 16.05 tok/s` (−5.71%). DS41's attention/indexer window is only 35–67 µs/layer (already overlapped by `mix_stream`) and routed experts already saturate DRAM (~200–220 GB/s), so side-stream prefetch competed for bandwidth and double-read weights. |
+| [E141](#e141--fused-decode-hc-expandcollapse-norm-and-bf16-routerroute-retained) | decode kernels | retained | Fused decode `hc_expand`/`hc_expand_sum` + `hc_collapse_norm` (`hc_expand_collapse_norm_kernel`, avoiding reading `h`/`h2` back and eliminating ~77 dependent launches/step) and fused BF16 router matvec + top-k route (`router_bf16_route_kernel`, 32 blocks × 384 threads with agent-fence last-block reduction, eliminating 40+ launches/step; ~117 launches/step removed total). Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies across AR and DSpark). Streamed `UD-IQ2_XXS` ABBA: AR greedy chat `17.73 → 17.82` (+0.55%), code `19.11 → 19.17` (+0.32%), long `16.94 → 17.02 tok/s` (+0.51%); DSpark greedy chat `21.74 → 21.75` (+0.05%), code `30.95 → 31.43` (+1.56%), long `27.80 → 27.88 tok/s` (+0.30%). |
 
 ## Milestones
 
@@ -5698,6 +5700,69 @@ distribution while `Q4_M256` Markov proposals shift 22 seeded draws on near-ties
   suites `conversation`, `tools`, `batch`, `long-context`, `image-inputs` and
   `cache` (all 14 sub-cases including disk restart) pass. Retained.
   [Runs](artifacts/2026-11-27-dspark-head-policy/runs.json).
+
+## E140 — Side-stream MALL decode weight prefetch and DLC expert reads (rejected)
+
+- **Date:** 2026-12-02 (baseline Gufo pin `f816a9b`, `c4d49c4`).
+- **Hypothesis:** Upstream Inkling 2 (`#1431`, `#1452`) and Qwen3.8 Flash-Next
+  (`#1433`, `#1453`) gained decode speed by prefetching dense weights into the
+  32 MiB MALL on a side stream during latency-bound phases and using
+  `__builtin_amdgcn_raw_buffer_load_b*` with `DLC` (`kDlc = 4`, bypass MALL
+  allocation, keep L0/L1/L2) on streamed routed expert GEMVs.
+- **Change:** Added `ds41_v41_prefetch` (8 blocks × 256 threads, 4 `uint4`
+  loads in flight per thread) on a non-blocking `prefetch_stream` warming up to
+  `20 MiB` of `attn_output_a` before attention and `attn_q_a` + `attn_kv` +
+  `12 MiB` of `attn_q_b` after `shared_moe` (or `16 MiB` of `output` on layer
+  39), and switched all 8 expert formats in `kernels/rocm/ds41_expert_gemv.hip.cpp`
+  to wave-uniform `wrsrc` + `DLC` buffer loads.
+- **Results (streamed `UD-IQ2_XXS`, AR greedy ABBA, fresh server per arm,
+  ~108.5 GiB expert cache, 12/12 SHA-256 identical replies):**
+
+| Workload | Baseline (A1 / A2 / Mean) | Candidate (B1 / B2 / Mean) | Delta |
+| --- | ---: | ---: | ---: |
+| `chat` (41 → 512) | 17.77 / 17.76 / **17.77** | 16.65 / 16.74 / **16.69** | **−6.05%** |
+| `code` (3,514 → 512) | 19.15 / 19.15 / **19.15** | 18.13 / 18.14 / **18.14** | **−5.32%** |
+| `long` (33,264 → 512) | 17.08 / 16.96 / **17.02** | 15.90 / 16.19 / **16.05** | **−5.71%** |
+
+- **Why it failed:** Unlike Inkling 2 (350–1,400 µs/layer global attention) or
+  Qwen3.8 Flash-Next (GDN recurrence + attention), DS41's attention + indexer
+  takes only 1.4–2.7 ms across all 40 layers (35–67 µs/layer, already overlapped
+  by `mix_stream`'s `hc_mix`), and routed experts already saturate DRAM
+  (~200–220 GB/s). Unconditional side-stream prefetching competed for DRAM
+  bandwidth and double-read weights. Reverted.
+
+## E141 — Fused decode HC expand+collapse-norm and BF16 router+route (retained)
+
+- **Date:** 2026-12-02 (baseline Gufo pin `f816a9b`, `c4d49c4`; BACKLOG item 4).
+- **Change:**
+  1. `ds41_v41_hc_expand_collapse_norm` and `ds41_v41_hc_expand_sum_collapse_norm`
+     (`hc_expand_collapse_norm_kernel<kSum>`): writes expanded `h`/`h2` and
+     immediately collapses and RMS-norms it into `xn` in one launch
+     (`#pragma clang fp reassociate(off)` with explicit `__builtin_fmaf` keeps
+     the result bit-identical to `hc_expand`/`hc_expand_sum` +
+     `hc_collapse_norm`), eliminating ~77 dependent launches/step and avoiding
+     reading `h`/`h2` back from memory.
+  2. `ds41_v41_router_bf16_route` (`router_bf16_route_kernel`): fuses the
+     decode BF16 router matvec (`matmul_bf16_vec8_kernel`'s exact loop) with
+     `route_kernel` (32 blocks × 384 threads, last block per token performs the
+     top-6 selection after an agent-scope fence), eliminating 40+ launches/step
+     (including `predict_layer` calls). Total: ~117 dependent launches/step
+     removed.
+- **Results (streamed `UD-IQ2_XXS`, greedy ABBA, fresh server per arm,
+  24/24 SHA-256 identical replies):**
+
+| Mode / Workload | Baseline (A1 / A2 / Mean) | E141 (B1 / B2 / Mean) | Delta |
+| --- | ---: | ---: | ---: |
+| AR `chat` (41 → 512) | 17.69 / 17.76 / **17.73** | 17.79 / 17.86 / **17.82** | **+0.55%** |
+| AR `code` (3,514 → 512) | 19.07 / 19.14 / **19.11** | 19.16 / 19.17 / **19.17** | **+0.32%** |
+| AR `long` (33,264 → 512) | 16.92 / 16.95 / **16.94** | 17.10 / 16.95 / **17.02** | **+0.51%** |
+| DSpark `chat` (41 → 512) | 21.82 / 21.66 / **21.74** | 21.77 / 21.73 / **21.75** | **+0.05%** |
+| DSpark `code` (3,514 → 512) | 31.57 / 30.33 / **30.95** | 31.37 / 31.49 / **31.43** | **+1.56%** |
+| DSpark `long` (33,264 → 512) | 27.69 / 27.90 / **27.80** | 27.94 / 27.82 / **27.88** | **+0.30%** |
+
+- **Verification:** `15/15` `deepseek41flash.*` tests pass, including new
+  bit-exact (`0.00e+00`) `ExpandCollapseCase` (`n=1,4,8`, `rows=0,6`) and
+  `RouterFusedCase` (`n=1,4,8,16`) in `deepseek41flash.hc_state_pass`. Retained.
 
 ## Backlog measurements without an E-number
 

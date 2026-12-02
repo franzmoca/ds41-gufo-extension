@@ -237,6 +237,15 @@ int ds41_v41_hc_expand(const float* y, const float* residual, const float* post,
 /* ds41_v41_hc_expand with y[t] = extra[t] + sum_r x[t, r, :]; extra may be NULL. */
 int ds41_v41_hc_expand_sum(const float* x, const float* extra, uint32_t rows, const float* residual, const float* post,
                            const float* comb, float* out, uint32_t hc, uint32_t dim, uint32_t n);
+/* Fused decode hc_expand + hc_collapse_norm (hc == 4): writes expanded state
+ * `out` and immediately collapses+RMSNorms it with `pre` and `norm_w` into `xn`. */
+int ds41_v41_hc_expand_collapse_norm(const float* y, const float* residual, const float* post, const float* comb,
+                                     float* out, const float* pre, const float* norm_w, float* xn, uint32_t hc,
+                                     uint32_t dim, float eps, uint32_t n);
+int ds41_v41_hc_expand_sum_collapse_norm(const float* x, const float* extra, uint32_t rows, const float* residual,
+                                         const float* post, const float* comb, float* out, const float* pre,
+                                         const float* norm_w, float* xn, uint32_t hc, uint32_t dim, float eps,
+                                         uint32_t n);
 
 /* Direction adapter edits of one sublayer's output y = extra + sum_r x[r]
  * (direction_adapter.hpp): the extra vectors act on extra alone
@@ -378,6 +387,13 @@ int ds41_v41_attention(float* q, const float* ring, const float* chunk, uint32_t
  * weights normalized and multiplied by route_scale. ids/weights are [n, k]. */
 int ds41_v41_route(const float* logits, const float* bias, int32_t* ids, float* weights, uint32_t n_experts,
                    uint32_t k, float route_scale, uint32_t n);
+/* Fused decode BF16 router matvec + top-k route for n <= 32 tokens and
+ * n_experts <= 512. Writes logits as matmul_bf16_vec8 and selects ids/weights
+ * bit-identically to ds41_v41_route. */
+#define DS41_V41_ROUTER_FUSED_MAX_TOKENS 32
+int ds41_v41_router_bf16_route(const uint16_t* w, const float* x, float* logits, const float* bias, int32_t* ids,
+                               float* weights, uint32_t n_experts, uint32_t dim, uint32_t k, float route_scale,
+                               uint32_t n);
 
 /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit); weight may be NULL. */
 int ds41_v41_swiglu(const float* gate, const float* up, const float* weight, float* out, uint32_t rows,

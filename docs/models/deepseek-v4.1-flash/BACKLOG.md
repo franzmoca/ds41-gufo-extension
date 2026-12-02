@@ -139,10 +139,11 @@ replay keeps it (E44), and traced gaps after long GEMVs overstate it by
 ~986 launches of a step are 2-3.4% of it, one fusion ~0.1%. [Traces](EXPERIMENTS.md#item-4-decode-launch-gaps-2026-10-29-2026-10-31).
 Only fewer launches help:
 
-- fusions: q rope into `q_b` (needs an epilogue pairing rows 8 lanes
-  apart), route into the router matvec, the window copy (cannot precede
-  attention, which reads the slot it overwrites); mix-collapse fusion was
-  slower (E49);
+- fusions: `hc_expand`/`hc_expand_sum` + `hc_collapse_norm` and BF16 `router`
+  + `route` are done (E141, ~117 launches/step removed, +0.3–0.55% AR decode);
+  remaining: q rope into `q_b` (needs an epilogue pairing rows 8 lanes apart),
+  the window copy (cannot precede attention, which reads the slot it
+  overwrites); mix-collapse fusion was slower (E49);
 - batching the per-session launches of a joint step;
 - a persistent per-layer kernel, the larger step.
 

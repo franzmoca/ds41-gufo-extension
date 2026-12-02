@@ -1478,13 +1478,20 @@ bool trace_predict(ds41_decoder* d, uint32_t il, uint32_t n, const float* x = nu
 
 /* Routes layer `target` on xn and records the prediction with the store. */
 void predict_layer(ds41_decoder* d, uint32_t target, uint32_t n) {
-  const ds41_layer_weights* nl = &d->engine->weights->layer[target];
+  const ds41_weights* w = d->engine->weights;
+  const ds41_layer_weights* nl = &w->layer[target];
   const uint32_t used = DS41_N_EXPERT_USED;
   const uint64_t rows = (uint64_t)d->capacity * DS41_N_EXPERT_USED;
   int32_t* ids = d->pred_pinned + (size_t)target * rows;
-  if (!router_logits(d, target, n) ||
-      ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b), d->pred_ids, d->pred_w,
-                     n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE, n) ||
+  const bool routed =
+      w->router_bf16 && n <= d->decode_rows && n <= DS41_V41_ROUTER_FUSED_MAX_TOKENS
+          ? ds41_v41_router_bf16_route(w->router_bf16 + (uint64_t)target * n_expert(d) * DS41_N_EMBD, d->xn, d->router,
+                                       f32(d, nl->ffn_exp_probs_b), d->pred_ids, d->pred_w, n_expert(d), DS41_N_EMBD,
+                                       used, DS41_EXPERT_WEIGHT_SCALE, n) == 0
+          : (router_logits(d, target, n) &&
+             ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b), d->pred_ids, d->pred_w, n_expert(d), used,
+                            DS41_EXPERT_WEIGHT_SCALE, n) == 0);
+  if (!routed ||
       hipMemcpyAsync(ids, d->pred_ids, (size_t)n * used * sizeof(int32_t),
                      hipMemcpyDeviceToHost, nullptr) != hipSuccess ||
       hipEventRecord(d->pred_events[target], nullptr) != hipSuccess)
@@ -1522,12 +1529,20 @@ bool predict_first_layer(ds41_decoder* d, uint32_t n) {
 }
 
 bool moe(ds41_decoder* d, uint32_t il, uint32_t n) {
-  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+  const ds41_weights* w = d->engine->weights;
+  const ds41_layer_weights* l = &w->layer[il];
   const int used = (int)DS41_N_EXPERT_USED;
-  if (!router_logits(d, il, n) ||
-      ds41_v41_route(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w, n_expert(d), used,
-                     DS41_EXPERT_WEIGHT_SCALE, n))
-    return false;
+  if (w->router_bf16 && n <= d->decode_rows && n <= DS41_V41_ROUTER_FUSED_MAX_TOKENS && d->image_runs.empty()) {
+    if (ds41_v41_router_bf16_route(w->router_bf16 + (uint64_t)il * n_expert(d) * DS41_N_EMBD, d->xn, d->router,
+                                   f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w, n_expert(d), DS41_N_EMBD, used,
+                                   DS41_EXPERT_WEIGHT_SCALE, n))
+      return false;
+  } else {
+    if (!router_logits(d, il, n) ||
+        ds41_v41_route(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w, n_expert(d), used,
+                       DS41_EXPERT_WEIGHT_SCALE, n))
+      return false;
+  }
   /* Image positions select with the image bias (the gate's bias_vl). */
   for (const auto& [first, end] : d->image_runs) {
     /* This layer's rows are the positions from d->pos. */
@@ -1947,7 +1962,6 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n, const J
     *mixed = true;
     return true;
   }
-  if (entered) return false;
   /* LoRA up terms join the expands (lora()); each layer's terms take at
    * most 1 + 1 + DS41_N_EXPERT_USED rows of lora_t per token. */
   const bool defer =
@@ -1960,24 +1974,30 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n, const J
     ds41_decoder* d;
     ~Undefer() { d->lora_defer = false; }
   } undefer{d};
-  /* Attention uses the pre-mix of the previous FFN (shifted mHC). */
+  /* Attention uses the pre-mix of the previous FFN (shifted mHC). When
+   * `entered` is set, the previous layer's fused close already wrote d->xn. */
   if (!hc_mix(d, l->hc_attn_fn, l->hc_attn_scale, l->hc_attn_base, d->h,
               d->pre[next], d->post, d->comb, n) ||
-      ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm), d->xn,
-                                kHc, kDim, eps, n) ||
-      !attention(d, il, n, joint) || !join_mix(d, n) ||
-      (steer_attn
-           ? ds41_v41_hc_expand_steer(nullptr, d->attn_out, 0, d->h, d->post,
-                                      d->comb, d->h2, kHc, kDim, n, steer_attn)
-       : d->lora_up[0].term[0].rank
-           ? ds41_v41_hc_expand_lora(d->attn_out, d->h, d->post, d->comb, d->h2,
-                                     kHc, kDim, n, &d->lora_up[0])
-           : ds41_v41_hc_expand(d->attn_out, d->h, d->post, d->comb, d->h2, kHc,
-                                kDim, n)))
+      (!entered && ds41_v41_hc_collapse_norm(d->h, d->pre[prev], f32(d, l->attn_norm), d->xn,
+                                             kHc, kDim, eps, n)) ||
+      !attention(d, il, n, joint) || !join_mix(d, n))
     return false;
+  const bool fused_attn_close = !steer_attn && !d->lora_up[0].term[0].rank;
+  if (fused_attn_close) {
+    if (ds41_v41_hc_expand_collapse_norm(d->attn_out, d->h, d->post, d->comb, d->h2, d->pre[next],
+                                         f32(d, l->ffn_norm), d->xn, kHc, kDim, eps, n))
+      return false;
+  } else if (steer_attn
+                 ? ds41_v41_hc_expand_steer(nullptr, d->attn_out, 0, d->h, d->post,
+                                            d->comb, d->h2, kHc, kDim, n, steer_attn)
+                 : ds41_v41_hc_expand_lora(d->attn_out, d->h, d->post, d->comb, d->h2,
+                                           kHc, kDim, n, &d->lora_up[0])) {
+    return false;
+  }
   /* The FFN uses this layer's attention pre-mix; its own pre-mix feeds the next attention. */
   if (!hc_mix(d, l->hc_ffn_fn, l->hc_ffn_scale, l->hc_ffn_base, d->h2, d->pre[prev], d->ffn_post, d->ffn_comb, n) ||
-      ds41_v41_hc_collapse_norm(d->h2, d->pre[next], f32(d, l->ffn_norm), d->xn, kHc, kDim, eps, n) ||
+      (!fused_attn_close &&
+       ds41_v41_hc_collapse_norm(d->h2, d->pre[next], f32(d, l->ffn_norm), d->xn, kHc, kDim, eps, n)) ||
       !moe(d, il, n) || !join_mix(d, n))
     return false;
   if (steer_ffn)
@@ -1987,6 +2007,13 @@ bool block(ds41_decoder* d, uint32_t il, int prev, int next, uint32_t n, const J
     return ds41_v41_hc_expand_sum_lora(d->down6, d->sd, DS41_N_EXPERT_USED,
                                        d->h2, d->ffn_post, d->ffn_comb, d->h,
                                        kHc, kDim, n, &d->lora_up[1]) == 0;
+  if (then && mixed) {
+    if (ds41_v41_hc_expand_sum_collapse_norm(d->down6, d->sd, DS41_N_EXPERT_USED, d->h2, d->ffn_post, d->ffn_comb,
+                                             d->h, d->pre[prev], f32(d, then->attn_norm), d->xn, kHc, kDim, eps, n))
+      return false;
+    *mixed = true;
+    return true;
+  }
   return ds41_v41_hc_expand_sum(d->down6, d->sd, DS41_N_EXPERT_USED, d->h2,
                                 d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
                                 n) == 0;
