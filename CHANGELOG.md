@@ -19,6 +19,12 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   removing ~117 dependent kernel launches per step with bit-identical outputs
   (streamed `UD-IQ2_XXS` AR greedy +0.32% to +0.55%, DSpark greedy +0.05% to
   +1.56%).
+* **decode:** added 4-block (`U = 2` for fused SwiGLU) `Q8_0` load-ahead to
+  single-row dense GEMV
+  ([E142](docs/models/deepseek-v4.1-flash/EXPERIMENTS.md#e142--read-ahead-1-row-q8_0-dense-gemv-retained)),
+  raising cold-DRAM `Q8_0` bandwidth (`q_b` +4.9%, `wo_b` +2.4%, `sh_down`
+  +2.8%) and speeding up streamed `UD-IQ2_XXS` AR greedy decode by +0.88% to
+  +1.66% on code/chat with bit-identical outputs.
 
 ### Build
 

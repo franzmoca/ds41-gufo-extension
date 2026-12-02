@@ -175,6 +175,7 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E139](#e139--dspark-q2_s64-screening-head-mall-resident-q4-markov-rerank-and-monotonic-width-policy-retained) | DSpark/speculation | retained | Replaced the DSpark drafter's full-vocab `Q6_K` output head (`2.56 ms`) and `5×` FP16 Markov `W2` (`1.51 ms`) with a draft-only `Q2_S64` screening head (`v_dot2_f32_f16`, `0.92 ms` at `n=5`, `1.40 ms` at `n=10`) + MALL-resident `Q4_M256` Markov `W2` (`18.6` vs `66.2 MB`, freeing `47.6 MiB`) + exact target-head top-128 rerank (`0.38 ms` ×5; combined head+Markov `4.07 → 1.30 ms`, `3.12×` faster; net drafter `+0.13 GiB`), cached the constant noise embedding, and replaced the additive `cycle_ms[w]` update with a separated proportional clamped `verify_ms[w]` update + `8.0 ms` monotonic per-row floor to prevent cold-miss width-5 lock. Greedy ABBA (24 short/long prompts + 2-way, 104/104 SHA-256 identical): `28.33 → 29.51 tok/s` (+4.18%, 22/24 faster; long 35K–56K `+6.54%` to `+8.01%`), 2-way `26.69 → 28.93 agg tok/s` (+8.36%). Sampled 53-request Pi coding-agent replay ABBA: `39.02 → 40.29 tok/s` (+3.26%; `49.37 → 50.17 tok/s`, +1.63% on 31/53 identical replies, 53/53 self-deterministic). |
 | [E140](#e140--side-stream-mall-decode-weight-prefetch-and-dlc-expert-reads-rejected) | decode kernels | rejected | Ported upstream Inkling 2 / Qwen3.8 Flash-Next's side-stream MALL decode weight prefetch (`8` blocks touching up to `20 MiB` of `attn_output_a` before attention and `attn_q_a` + `attn_kv` + `12 MiB` of `attn_q_b` during MoE) paired with `raw_buffer_load` `DLC` (`kDlc = 4`) routed expert reads in `ds41_expert_gemv.hip.cpp`. Bit-exact (`15/15` tests, 12/12 SHA-256 identical replies), but AR greedy ABBA regressed across all workloads: chat `17.77 → 16.69` (−6.05%), code `19.15 → 18.14` (−5.32%), long `17.02 → 16.05 tok/s` (−5.71%). DS41's attention/indexer window is only 35–67 µs/layer (already overlapped by `mix_stream`) and routed experts already saturate DRAM (~200–220 GB/s), so side-stream prefetch competed for bandwidth and double-read weights. |
 | [E141](#e141--fused-decode-hc-expandcollapse-norm-and-bf16-routerroute-retained) | decode kernels | retained | Fused decode `hc_expand`/`hc_expand_sum` + `hc_collapse_norm` (`hc_expand_collapse_norm_kernel`, avoiding reading `h`/`h2` back and eliminating ~77 dependent launches/step) and fused BF16 router matvec + top-k route (`router_bf16_route_kernel`, 32 blocks × 384 threads with agent-fence last-block reduction, eliminating 40+ launches/step; ~117 launches/step removed total). Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies across AR and DSpark). Streamed `UD-IQ2_XXS` ABBA: AR greedy chat `17.73 → 17.82` (+0.55%), code `19.11 → 19.17` (+0.32%), long `16.94 → 17.02 tok/s` (+0.51%); DSpark greedy chat `21.74 → 21.75` (+0.05%), code `30.95 → 31.43` (+1.56%), long `27.80 → 27.88 tok/s` (+0.30%). |
+| [E142](#e142--read-ahead-1-row-q8_0-dense-gemv-retained) | decode kernels | retained | Added explicit `SplitRaw` load-ahead (`U = 4` plain, `U = 2` fused SwiGLU) to single-row (`kCols == 1`) `Q8_0` `gemv_kernel` in `ds41_gemv.hip.cpp`. Cold-DRAM `ds41_gemv_bench Q8_0`: `q_b` S4 `213.3 → 223.8` (+4.9%), `wo_b` S8 `218.5 → 223.8` (+2.4%), `sh_down` S2 `207.5 → 213.4` (+2.8%), `wo_a` S8 `218.6 → 219.7 GB/s`. Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies). Streamed `UD-IQ2_XXS` ABBA vs E141: AR greedy chat `17.67 → 17.96` (+1.66%), code `19.12 → 19.29` (+0.88%), long `17.06 → 17.07 tok/s` (+0.04%); DSpark greedy within policy variance (`chat` −0.25%, `code` +0.13%, `long` −0.77%). `Q6_K` `U = 2` regressed the 543 MB output head (`232.4 → 229.3 GB/s`) and `rope_tail_fp4` flipped a 1-ULP FP4 boundary on the 33K prompt under `-ffast-math`; neither was kept. |
 
 ## Milestones
 
@@ -5763,6 +5764,38 @@ distribution while `Q4_M256` Markov proposals shift 22 seeded draws on near-ties
 - **Verification:** `15/15` `deepseek41flash.*` tests pass, including new
   bit-exact (`0.00e+00`) `ExpandCollapseCase` (`n=1,4,8`, `rows=0,6`) and
   `RouterFusedCase` (`n=1,4,8,16`) in `deepseek41flash.hc_state_pass`. Retained.
+
+## E142 — Read-ahead 1-row `Q8_0` dense GEMV (retained)
+
+- **Date:** 2026-12-02 (baseline E141, `4740e5c`).
+- **Change:** Added explicit `Format<8>::SplitRaw` load-ahead (`U = 4` for
+  plain projections, `U = 2` for fused SwiGLU) to the `kCols == 1` loop of
+  `gemv_kernel` in `kernels/rocm/ds41_gemv.hip.cpp`, preserving exact block and
+  FMA accumulation order.
+- **Standalone (`ds41_gemv_bench Q8_0`, cold DRAM):** `q_b` S4 `213.3 → 223.8`
+  (+4.9%), `wo_b` S8 `218.5 → 223.8` (+2.4%), `sh_down` S2 `207.5 → 213.4`
+  (+2.8%), `wo_a` S8 `218.6 → 219.7 GB/s`.
+- **Results (streamed `UD-IQ2_XXS`, greedy ABBA vs E141, fresh server per arm,
+  24/24 SHA-256 identical replies):**
+
+| Mode / Workload | E141 (A1 / A2 / Mean) | E142 (B1 / B2 / Mean) | Delta |
+| --- | ---: | ---: | ---: |
+| AR `chat` (41 → 512) | 17.60 / 17.73 / **17.67** | 17.97 / 17.95 / **17.96** | **+1.66%** |
+| AR `code` (3,514 → 512) | 19.17 / 19.08 / **19.12** | 19.32 / 19.26 / **19.29** | **+0.88%** |
+| AR `long` (33,264 → 512) | 17.11 / 17.02 / **17.06** | 17.15 / 17.00 / **17.07** | **+0.04%** |
+| DSpark `chat` (41 → 512) | 21.62 / 21.78 / **21.70** | 21.54 / 21.74 / **21.64** | **−0.25%** |
+| DSpark `code` (3,514 → 512) | 30.88 / 31.16 / **31.02** | 30.72 / 31.39 / **31.06** | **+0.13%** |
+| DSpark `long` (33,264 → 512) | 28.14 / 27.88 / **28.01** | 27.90 / 27.68 / **27.79** | **−0.77%** |
+
+- **Rejected companions:**
+  - `Q6_K` `U = 2` read-ahead: regressed the 543 MB `output` head in
+    `ds41_gemv_bench Q6_K` (`232.4 → 229.3 GB/s`, −1.3%) from higher VGPR
+    pressure; dropped.
+  - Fused `rope_tail` + `fp4_fake_quant`/`fp4_store` (`ds41_v41_rope_tail_fp4`):
+    passed unit tests and `chat`/`code` SHA-256, but flipped a 1-ULP FP4
+    boundary during the 33K-token `long` prefill under `-ffast-math`; dropped.
+- **Verification:** `15/15` `deepseek41flash.*` tests pass (`mmq_typed` confirms
+  `n = 1` bit-identical to `n = 2..16`). Retained.
 
 ## Backlog measurements without an E-number
 
