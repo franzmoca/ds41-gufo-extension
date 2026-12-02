@@ -5,6 +5,10 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+## 0.7.0 (2026-12-02)
+
+Built on upstream Gufo `f816a9bf`; needs extension API 0.3.43 or later.
+
 ### Dependencies
 
 * **Gufo:** pinned to `f816a9bf` (extension API 0.3.64). The vision encoder now

@@ -80,6 +80,16 @@ again.
 
 ## Functional checks
 
+Release 0.7.0, December 2, 2026, on streamed `UD-IQ2_XXS` with the `MXFP8` Engram,
+DSpark and the vision projector, built at Gufo `f816a9bf` and run with Gufo's runner at
+the same revision:
+
+- With two sessions, the `conversation`, `tools`, `long-context`, `image-inputs` and
+  `cache` (all 14 sub-cases, disk restart included) suites passed.
+- All 15 `deepseek41flash.*` unit and GPU tests passed (`hc_state_pass` verifies
+  bit-exactness of the fused decode HC expand+collapse-norm and BF16 router+route
+  kernels; `mmq_typed` verifies bit-exactness of 1-row `Q8_0` load-ahead).
+
 Release 0.6.0, November 27, 2026, on streamed `UD-IQ2_XXS` with the `MXFP8` Engram,
 DSpark and the vision projector, built at Gufo `c14cef2d` and run with Gufo's runner at
 the same revision:
