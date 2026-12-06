@@ -1,5 +1,12 @@
 # DeepSeek V4.1 Flash for Gufo
 
+> [!NOTE]
+> **DeepSeek V4.1 Flash is now supported in upstream Gufo**
+> ([gufo-org/gufo#1640](https://github.com/gufo-org/gufo/pull/1640)). Most users should
+> run Gufo directly. I'm keeping this extension for experiments, but it may be updated
+> less often. Use it only if you need something upstream doesn't support yet, such as
+> [adapters](#adapters) or other quants.
+
 Run **DeepSeek-V4.1-Flash-1017**, a 763B-parameter mixture-of-experts model with a
 native 1M-token context, on a single AMD Strix Halo with 128 GB of unified memory.
 
