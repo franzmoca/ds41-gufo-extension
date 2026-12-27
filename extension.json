@@ -252,6 +252,7 @@
   "licenses": [
     "LICENSE",
     "LICENSES/gufo.txt",
+    "LICENSES/xolotl-expert-rank.txt",
     "LICENSE.ds4"
   ]
 }

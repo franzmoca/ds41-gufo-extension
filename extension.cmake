@@ -142,6 +142,7 @@ endif()
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/gufo.txt"
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/xolotl-expert-rank.txt"
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE.ds4"
   DESTINATION share/licenses/gufo/extensions/deepseek41multidrive)
 

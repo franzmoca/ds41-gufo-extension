@@ -85,6 +85,7 @@ def convert(text: str) -> str:
         line = line.replace("deepseek_v41_flash", "deepseek41_multidrive")
         line = line.replace("DS41_MODEL_SHAPE_NAME", "MD41_MODEL_SHAPE_NAME")
         line = line.replace("tools/models/deepseek41flash", "tools/ds41")
+        line = line.replace("licenses/xolotl", "LICENSES/xolotl")
         line = line.replace("deepseek41flash", "deepseek41multidrive")
         line = re.sub(r"\bbridge_kernel\b", "md41_bridge_kernel", line)
         line = re.sub(r"\bmul_mat_vec_q_switch_type\b", "md41_mul_mat_vec_q_switch_type", line)
