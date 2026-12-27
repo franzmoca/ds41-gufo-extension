@@ -5,9 +5,9 @@
 
 #include <cstdint>
 
-typedef float (*ds41_vec_dot_q_hip_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
+typedef float (*md41_vec_dot_q_hip_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
-static constexpr __device__ ds41_vec_dot_q_hip_t ds41_get_vec_dot_q_hip(ggml_type type) {
+static constexpr __device__ md41_vec_dot_q_hip_t md41_get_vec_dot_q_hip(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
         case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
@@ -238,7 +238,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 }
 
 // Host function: returns the max batch size for the current arch+type at runtime.
-int ds41_get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+int md41_get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // NVIDIA: Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (DS41_GGML_HIP_CC_IS_NVIDIA(cc)) {
         if (cc == DS41_GGML_HIP_CC_VOLTA || cc >= DS41_GGML_HIP_CC_ADA_LOVELACE) {
@@ -389,24 +389,24 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
 }
 
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*ds41_ggml_hip_get_physical_warp_size(), 1)
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id())*md41_ggml_hip_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
-        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, const ds41_ggml_hip_mm_fusion_args_device fusion, float * __restrict__ dst,
+        const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids, const md41_ggml_hip_mm_fusion_args_device fusion, float * __restrict__ dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride) {
 
-    constexpr int qk  = ds41_ggml_hip_type_traits<type>::qk;
-    constexpr int qi  = ds41_ggml_hip_type_traits<type>::qi;
+    constexpr int qk  = md41_ggml_hip_type_traits<type>::qk;
+    constexpr int qi  = md41_ggml_hip_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id);
     constexpr int rows_per_hip_block = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
-    constexpr int warp_size = ds41_ggml_hip_get_physical_warp_size();
+    constexpr int warp_size = md41_ggml_hip_get_physical_warp_size();
 
-    constexpr ds41_vec_dot_q_hip_t ds41_vec_dot_q_hip = ds41_get_vec_dot_q_hip(type);
+    constexpr md41_vec_dot_q_hip_t md41_vec_dot_q_hip = md41_get_vec_dot_q_hip(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_hip_block*blockIdx.x;
@@ -496,11 +496,11 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_hip_block; ++i) {
-                tmp[j][i] += ds41_vec_dot_q_hip(
+                tmp[j][i] += md41_vec_dot_q_hip(
                     vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[j][i] += ds41_vec_dot_q_hip(
+                        tmp_gate[j][i] += md41_vec_dot_q_hip(
                             vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                     }
                 }
@@ -572,13 +572,13 @@ static __global__ void mul_mat_vec_q(
                     }
                     switch (active_glu) {
                         case GGML_GLU_OP_SWIGLU:
-                            result *= ds41_ggml_hip_op_silu_single(gate_value);
+                            result *= md41_ggml_hip_op_silu_single(gate_value);
                             break;
                         case GGML_GLU_OP_GEGLU:
-                            result *= ds41_ggml_hip_op_gelu_single(gate_value);
+                            result *= md41_ggml_hip_op_gelu_single(gate_value);
                             break;
                         case GGML_GLU_OP_SWIGLU_OAI: {
-                            result = ds41_ggml_hip_op_swiglu_oai_single(gate_value, result);
+                            result = md41_ggml_hip_op_swiglu_oai_single(gate_value, result);
                             break;
                         }
                         default:
@@ -603,7 +603,7 @@ static __global__ void mul_mat_vec_q(
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
 template <ggml_type type, int c_rows_per_block>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ds41_ggml_hip_get_physical_warp_size(), 1)
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*md41_ggml_hip_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe(
         const void * __restrict__ vx, const void * __restrict__ vy, const int32_t * __restrict__ ids,
         float * __restrict__ dst,
@@ -612,12 +612,12 @@ static __global__ void mul_mat_vec_q_moe(
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride) {
 
-    constexpr int qk  = ds41_ggml_hip_type_traits<type>::qk;
-    constexpr int qi  = ds41_ggml_hip_type_traits<type>::qi;
+    constexpr int qk  = md41_ggml_hip_type_traits<type>::qk;
+    constexpr int qi  = md41_ggml_hip_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
-    constexpr int warp_size = ds41_ggml_hip_get_physical_warp_size();
+    constexpr int warp_size = md41_ggml_hip_get_physical_warp_size();
 
-    constexpr ds41_vec_dot_q_hip_t ds41_vec_dot_q_hip = ds41_get_vec_dot_q_hip(type);
+    constexpr md41_vec_dot_q_hip_t md41_vec_dot_q_hip = md41_get_vec_dot_q_hip(type);
 
     const uint32_t token_idx   = threadIdx.y;
     const int      row0        = c_rows_per_block*blockIdx.x;
@@ -653,7 +653,7 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += ds41_vec_dot_q_hip(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            tmp[i] += md41_vec_dot_q_hip(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
         }
     }
 
@@ -684,7 +684,7 @@ static std::pair<dim3, dim3> calc_launch_params(
 
 template<ggml_type type, int c_ncols_dst, bool small_k = false>
 static void mul_mat_vec_q_switch_fusion(
-        const void * vx, const void * vy, const int32_t * ids, const ds41_ggml_hip_mm_fusion_args_device fusion, float * dst,
+        const void * vx, const void * vy, const int32_t * ids, const md41_ggml_hip_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
         const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
@@ -734,7 +734,7 @@ static void mul_mat_vec_q_moe_launch(
 
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
-        const void * vx, const void * vy, const int32_t * ids, const ds41_ggml_hip_mm_fusion_args_device fusion, float * dst,
+        const void * vx, const void * vy, const int32_t * ids, const md41_ggml_hip_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
@@ -749,9 +749,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
     const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
 
-    const int device = ds41_ggml_hip_get_device();
-    const int                     cc        = ds41_ggml_hip_info().devices[device].cc;
-    const int warp_size = ds41_ggml_hip_info().devices[device].warp_size;
+    const int device = md41_ggml_hip_get_device();
+    const int                     cc        = md41_ggml_hip_info().devices[device].cc;
+    const int warp_size = md41_ggml_hip_info().devices[device].warp_size;
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
@@ -760,8 +760,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
-        constexpr int qk                    = ds41_ggml_hip_type_traits<type>::qk;
-        constexpr int qi                    = ds41_ggml_hip_type_traits<type>::qi;
+        constexpr int qk                    = md41_ggml_hip_type_traits<type>::qk;
+        constexpr int qi                    = md41_ggml_hip_type_traits<type>::qi;
         constexpr int vdr                   = get_vdr_mmvq(type);
         const int     blocks_per_row_x      = ncols_x / qk;
         const int     blocks_per_iter_1warp = vdr * warp_size / qi;
@@ -896,10 +896,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     GGML_UNUSED(has_fusion);
 }
-// ds4: was `static` in upstream. Exposed here so ds41_mmq.cu can call mmvq
+// ds4: was `static` in upstream. Exposed here so md41_mmq.cu can call mmvq
 // directly without going through the ggml_tensor dispatch entries below.
-void mul_mat_vec_q_switch_type(
-        const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ds41_ggml_hip_mm_fusion_args_device fusion, float * dst,
+void md41_mul_mat_vec_q_switch_type(
+        const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const md41_ggml_hip_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int nchannels_x, const int nchannels_y, const int nchannels_dst,
@@ -1045,7 +1045,7 @@ void mul_mat_vec_q_switch_type(
     }
 }
 
-// ds4: ggml-graph entry points elided.  ds4 calls mul_mat_vec_q_switch_type
-// (above) directly through ds41_mmq.cu and never builds ggml_tensor structs.
+// ds4: ggml-graph entry points elided.  ds4 calls md41_mul_mat_vec_q_switch_type
+// (above) directly through md41_mmq.cu and never builds ggml_tensor structs.
 // Re-enable with DS41_MMVQ_INCLUDE_GGML_ENTRIES if the full upstream entries
 // are needed for parity comparisons against llama.cpp.

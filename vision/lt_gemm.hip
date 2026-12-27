@@ -7,7 +7,7 @@
 #include <span>
 #include <vector>
 
-namespace gufo::models::deepseek_v41_flash::vision {
+namespace gufo::models::deepseek41_multidrive::vision {
 namespace {
 
 constexpr std::size_t kMaxAlgorithms = 16;
@@ -163,4 +163,4 @@ bool LtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
                          nullptr, 0, stream) == HIPBLAS_STATUS_SUCCESS;
 }
 
-}  // namespace gufo::models::deepseek_v41_flash::vision
+}  // namespace gufo::models::deepseek41_multidrive::vision

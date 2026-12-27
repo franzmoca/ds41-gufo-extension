@@ -29,7 +29,7 @@
 #include "engine.hpp"
 #include "provider_options.hpp"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 namespace {
 
 constexpr std::size_t kDefaultContext = 4096;
@@ -189,6 +189,10 @@ int RunDeepSeekBenchmarkImpl(
                                std::string* error_msg) -> int {
     if (!session.EvaluatePending(error_msg))
       return -1;
+    if (const int drawn = session.DeviceSample(sampler); drawn >= 0) {
+      sampler.Accept(static_cast<sampling::TokenId>(drawn));
+      return drawn;
+    }
     const auto logits = session.CopyLogits(error_msg);
     if (logits.empty())
       return -1;
@@ -365,7 +369,7 @@ int RunDeepSeekBenchmarkImpl(
                     if (generated[i].size() == count)
                       continue;
                     active.push_back(i);
-                    const ds41_dspark_sampler* hook = nullptr;
+                    const md41_dspark_sampler* hook = nullptr;
                     if (sampled) {
                       bridges.push_back(
                           std::make_unique<DsparkSamplerBridge>(samplers[i]));
@@ -470,7 +474,6 @@ int RunDeepSeekBenchmarkImpl(
                   ? gufo::core::SessionMode::kAutoregressive
                   : gufo::core::SessionMode::kSpeculative,
               static_cast<std::uint32_t>(required_context), &error);
-          prepared_depth = 0;
         }
         if (prepared_session == nullptr ||
             !prepared_session->Sync(std::span(tokens.data(), depth), &error)) {
@@ -691,7 +694,8 @@ static gufo::ReasoningOptions PromptReasoningOptions(
 
 static std::shared_ptr<Model> LoadDeepSeekModel(
     const ext::TextPromptOptions& opt, const core::GgufReader& reader,
-    std::chrono::steady_clock::time_point load_start) {
+    std::chrono::steady_clock::time_point load_start,
+    TemplateRelease* release) {
   if (opt.force_cpu) {
     std::cerr << "DeepSeek V4.1 Flash is supported only by the ROCm backend\n";
     PrintModelLoadTime(load_start, false);
@@ -699,7 +703,8 @@ static std::shared_ptr<Model> LoadDeepSeekModel(
   }
   std::string template_error;
   std::string template_warning;
-  if (!ValidateGgufTemplate(reader, &template_error, &template_warning)) {
+  if (!ValidateGgufTemplate(reader, &template_error, &template_warning,
+                            release)) {
     std::cerr << "Unsupported DeepSeek chat template: " << template_error
               << '\n';
     PrintModelLoadTime(load_start, false);
@@ -786,7 +791,7 @@ static int GenerateDeepSeekResponse(const ext::TextPromptOptions& opt,
   session.BeginRequest();
 
   if (opt.verbose) {
-    std::cout << "[Engine]: DeepSeek V4.1 Flash ROCm (gfx1151)\n"
+    std::cout << "[Engine]: DeepSeek V4.1 Flash ROCm (RDNA 3.5)\n"
               << "Model: " << model->ModelName() << '\n'
               << "Prompt tokens: " << prompt_tokens.size() << '\n'
               << "Max tokens: " << opt.max_tokens << '\n'
@@ -890,7 +895,8 @@ static int GenerateDeepSeekResponse(const ext::TextPromptOptions& opt,
 static int RunDeepSeekPromptImpl(
     const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point load_start) {
-  auto model = LoadDeepSeekModel(opt, reader, load_start);
+  TemplateRelease release = TemplateRelease::k1017;
+  auto model = LoadDeepSeekModel(opt, reader, load_start, &release);
   if (!model)
     return 1;
   std::string error;
@@ -918,8 +924,9 @@ static int RunDeepSeekPromptImpl(
                         .reasoning_content = {},
                         .tool_calls = {},
                         .tool_call_id = {}});
-    prompt_tokens =
-        model->EncodeChat(messages, ResolveDeepSeekChatOptions(reasoning));
+    auto chat_options = ResolveDeepSeekChatOptions(reasoning);
+    chat_options.release = release;
+    prompt_tokens = model->EncodeChat(messages, chat_options);
   } else {
     prompt_tokens = model->Tokenize(opt.prompt_text);
   }
@@ -934,7 +941,8 @@ static int RunDeepSeekChatImpl(
                  "--raw for raw text\n";
     return 1;
   }
-  auto model = LoadDeepSeekModel(opt, reader, load_start);
+  TemplateRelease release = TemplateRelease::k1017;
+  auto model = LoadDeepSeekModel(opt, reader, load_start, &release);
   if (!model)
     return 1;
   std::string error;
@@ -955,7 +963,8 @@ static int RunDeepSeekChatImpl(
                        .tool_call_id = {}});
   }
   const auto reasoning = PromptReasoningOptions(opt);
-  const auto chat_options = ResolveDeepSeekChatOptions(reasoning);
+  auto chat_options = ResolveDeepSeekChatOptions(reasoning);
+  chat_options.release = release;
   std::cout << "=== Gufo Interactive Chat (DeepSeek V4.1 Flash) ===\n"
             << "Type 'exit' or Ctrl+D to quit.\n\n";
   for (std::string input;;) {
@@ -1013,4 +1022,4 @@ int RunDeepSeekChat(const ext::TextPromptOptions& opt,
   return RunDeepSeekChatImpl(opt, reader, model_load_start);
 }
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive

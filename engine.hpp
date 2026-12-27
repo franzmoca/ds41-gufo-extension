@@ -4,40 +4,47 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/sampling.hpp>
+#include <gufo/ext/session_mode.hpp>
+#include <gufo/ext/text.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <gufo/ext/session_mode.hpp>
 #include "chat_template.hpp"
 #include "runtime/model.h"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::hip {
+class DeviceLoraModel;
+}  // namespace gufo::hip
+
+namespace gufo::models::deepseek41_multidrive {
 
 struct ModelOptions {
   std::uint32_t max_context = 4096;
   /// Most prompt tokens per prefill batch (16 to 4096; 0 is the default,
   /// 2048). 4096 prefills about 5% faster for 1.2 GiB more activations.
   std::uint32_t prefill_batch = 0;
-  /// Run every decoder layer over every prompt token instead of the decoder
-  /// SWA bounded replay over each prompt's last 140 tokens (about half the
-  /// prefill time).
-  bool exact_prefill = false;
-  /// Keep dense weights resident and stream routed experts from the SSD;
-  /// without it, a model that does not fit available memory fails to load.
-  bool stream_experts = false;
-  /// Streamed expert cache bytes (0 sizes it from available memory).
+  /// Keep dense weights resident and stream routed experts from the SSD.
+  /// False keeps every expert in memory, and loading fails when the model does
+  /// not fit; nullopt streams only then.
+  std::optional<bool> stream_experts;
+  /// Streamed expert cache bytes (0 sizes it from available memory); nonzero
+  /// streams.
   std::uint64_t expert_cache_bytes = 0;
 
   /// Optional DSpark support model. Empty leaves speculative decoding off.
   std::string dspark_model_path;
-
-  /// Optional --adapter file (adapter.hpp): a direction or LoRA adapter, and
-  /// the factor on its own scale. Empty leaves the engine bit-identical.
-  std::string adapter_path;
-  float adapter_scale = 1.0f;
+  /// Runs the model as one rank of a TP2 pair (md41_engine_options::tp).
+  std::shared_ptr<gufo::distributed::TpCommunicator> tp;
+  /// Sessions the caller will create (md41_engine_options::sessions).
+  std::uint32_t sessions = 1;
+  /// GPU memory the caller will take beside the model, for the announced need
+  /// (md41_engine_options::beside_bytes).
+  std::uint64_t beside_bytes = 0;
 };
 
 class ContinuationAdapter;
@@ -55,9 +62,12 @@ struct SessionDsparkBatchItem {
   std::uint32_t max_draft_tokens = 5;
   std::vector<int>* emitted = nullptr;
   /// Request sampler for a sampled cycle; null runs the greedy cycle.
-  const ds41_dspark_sampler* sampler = nullptr;
+  const md41_dspark_sampler* sampler = nullptr;
   /// Request generation leaves EOS unconsumed; fixed-length benchmarks do not.
   bool stop_at_eos = false;
+  /// With it, an adapted target's nonfinite logits fail only this item: set to
+  /// true, with nothing emitted and the session invalid.
+  bool* nonfinite = nullptr;
 };
 
 /// GPU operations, including session creation/destruction, share scratch
@@ -107,14 +117,13 @@ public:
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] std::uint32_t MaxContext() const noexcept;
   [[nodiscard]] bool HasDspark() const;
-  [[nodiscard]] bool ExactPrefill() const;
   /// Most prompt tokens one prefill batch evaluates beside other work.
   [[nodiscard]] std::uint32_t PrefillBatch() const noexcept;
   /// Routed experts stream from the SSD through a bounded cache.
   [[nodiscard]] bool StreamsExperts() const noexcept;
   /// The streamed expert store serving sizes once the sessions exist; null
   /// for a resident model.
-  [[nodiscard]] gufo::expert_stream::Store* ExpertStore() const noexcept;
+  [[nodiscard]] gufo::md41_store::Store* ExpertStore() const noexcept;
   /// Unmaps the wide prefill rows of every session (Session::MapWideScratch).
   void ReleaseWideScratch() const;
   /// Without serving (`gufo prompt`, `gufo bench`): sizes and fills the
@@ -125,21 +134,25 @@ public:
   /// Routes image positions with the MoE gates' image bias, for image
   /// prompts; enable it before creating sessions.
   [[nodiscard]] bool EnableImageRouting(std::string* error_msg = nullptr);
-  /// The loaded adapter for cache identities: "none", or its kind, file
-  /// digest, mode and effective scale.
-  [[nodiscard]] const std::string& AdapterIdentity() const noexcept {
-    return adapter_identity_;
+  /// The TP2 pair's transport, or null on one GPU.
+  [[nodiscard]] const std::shared_ptr<gufo::distributed::TpCommunicator>&
+  TpCommunicator() const noexcept {
+    return options_.tp;
   }
+  /// Reads a GGUF LoRA for the attention output, shared and routed expert
+  /// down and Engram projections, and uploads its factors. Throws for a file
+  /// this model does not take.
+  [[nodiscard]] ext::TextLoraRegistration RegisterLora(const std::string& path);
 
 private:
-  Model(ds41_engine* engine, ModelOptions options,
-        std::string adapter_identity);
+  Model(md41_engine* engine, ModelOptions options);
 
-  ds41_engine* engine_ = nullptr;
+  md41_engine* engine_ = nullptr;
   ModelOptions options_;
-  std::string adapter_identity_;
+  std::unique_ptr<hip::DeviceLoraModel> lora_model_;
 
   friend class Session;
+  friend struct LoraTestAccess;
 };
 
 class Session final {
@@ -159,13 +172,20 @@ public:
   // a shorter part continues the prompts CanContinue accepts. `images` hold
   // the input embeddings of the image spans (the positions holding
   // DS41_IMAGE_TOKEN) that this part evaluates; they need EnableImageRouting.
+  // `after` holds the tokens the next Sync evaluates, whose Engram rows the
+  // last batch reads ahead.
   [[nodiscard]] bool Sync(std::span<const int> prompt,
                           std::string* error_msg = nullptr,
                           std::size_t prompt_end = 0,
-                          std::span<const ds41_image_span> images = {});
+                          std::span<const md41_image_span> images = {},
+                          std::span<const int> after = {});
   [[nodiscard]] int SelectNext(float temperature, std::uint64_t* rng_state,
                                int top_k = 0, float top_p = 1.0F,
                                float min_p = 0.0F) const;
+  /// The next token drawn on the device, when `sampler` selects by plain
+  /// softmax sampling without logprobs: the token its host draw would give,
+  /// from the same RNG state. -1 leaves the sampler unchanged for a host draw.
+  [[nodiscard]] int DeviceSample(sampling::SamplerState& sampler) const;
   [[nodiscard]] bool Evaluate(int token, std::string* error_msg = nullptr);
   /// True when this session has a DSpark drafter attached.
   [[nodiscard]] bool DsparkEnabled() const;
@@ -183,7 +203,7 @@ public:
                                 std::uint32_t max_draft_tokens,
                                 std::vector<int>* emitted,
                                 std::string* error_msg = nullptr,
-                                const ds41_dspark_sampler* sampler = nullptr,
+                                const md41_dspark_sampler* sampler = nullptr,
                                 bool stop_at_eos = false);
   /// A speculative step's last emitted token stays unevaluated until the next
   /// step. Evaluates it so that plain steps (Evaluate) can continue.
@@ -217,27 +237,39 @@ public:
   void SetCancellationCheck(CancellationCheck is_cancelled);
   void Invalidate() noexcept;
 
+  /// Selects the target's LoRA updates (null: none); the drafter keeps its
+  /// weights. Returns whether the selection changed: the evaluated state then
+  /// belongs to the old one and must be reset.
+  [[nodiscard]] bool InstallLora(
+      std::shared_ptr<const ext::TextLoraSelection> selection);
+  [[nodiscard]] bool Adapted() const;
+  /// Whether the last evaluation failed on an adapted target's nonfinite
+  /// logits.
+  [[nodiscard]] bool NonfiniteLogits() const;
+
   [[nodiscard]] int Position() const;
   [[nodiscard]] int ContextSize() const;
   [[nodiscard]] std::uint32_t PrefillCapacity() const;
-  /// Wide prefill rows (ds41_decoder_map_wide): the bytes a map takes (0:
-  /// none), whether a prompt with `remaining` uncached tokens runs wider
-  /// passes once they are mapped, and mapping and releasing them.
-  [[nodiscard]] std::uint64_t WideScratchBytes() const;
+  /// Wide prefill rows (md41_decoder_map_wide): the bytes a map for a
+  /// prompt of `remaining` uncached tokens takes (0: none), whether such a
+  /// prompt runs wider passes once they are mapped, and mapping and
+  /// releasing them.
+  [[nodiscard]] std::uint64_t WideScratchBytes(std::uint64_t remaining) const;
   [[nodiscard]] bool WantsWidePrefill(std::uint64_t remaining) const;
-  [[nodiscard]] bool MapWideScratch();
+  [[nodiscard]] bool MapWideScratch(std::uint64_t remaining);
   void ReleaseWideScratch();
   [[nodiscard]] std::uint64_t PayloadBytes() const;
 
 private:
-  Session(std::shared_ptr<Model> model, ds41_session* session);
+  Session(std::shared_ptr<Model> model, md41_session* session);
 
   std::shared_ptr<Model> model_;
-  ds41_session* session_ = nullptr;
+  md41_session* session_ = nullptr;
   CancellationCheck is_cancelled_;
 
   friend class Model;
   friend class ContinuationAdapter;
+  friend struct LoraTestAccess;
 };
 
 class SessionSnapshot final {
@@ -254,13 +286,13 @@ public:
   [[nodiscard]] bool CopyTo(std::span<std::uint8_t> destination) const noexcept;
 
 private:
-  explicit SessionSnapshot(ds41_session_snapshot snapshot);
+  explicit SessionSnapshot(md41_session_snapshot snapshot);
 
-  ds41_session_snapshot snapshot_{};
+  md41_session_snapshot snapshot_{};
 
   friend class Session;
 };
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_ENGINE_HPP_

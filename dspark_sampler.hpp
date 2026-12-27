@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <gufo/ext/sampling.hpp>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,10 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/sampling.hpp>
 #include "runtime/model.h"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 /// Lends a request sampler to DSpark cycles.
 ///
@@ -24,6 +24,8 @@ namespace gufo::models::deepseek_v41_flash {
 /// Target filters and penalties always see the complete vocabulary and only
 /// accepted history. Greedy requests use point-mass proposals; sampled
 /// requests can draw from bounded q, including unfiltered target sampling.
+/// Plain softmax requests draw by key instead: a token then depends on the
+/// prefix and the seed alone, so drafts and their widths cannot change it.
 /// A rejected draw becomes the next cycle's anchor. The owner records emitted
 /// tokens and copies RNG state back after each cycle with `rng_state()`.
 class DsparkSamplerBridge {
@@ -47,17 +49,28 @@ public:
             .device_temperature =
                 sampler.config().logprobs ? nullptr : &DeviceTemperature,
             .device_mask = &DeviceMask,
+            .draw_temperature = &DrawTemperature,
             .uniform = &DrawUniform,
             .rng = &Rng,
             .set_rng = &SetRng,
+            .adopt = sampler.config().logprobs ? &Adopt : nullptr,
+            .failure = &Failure,
+            .raise = &Raise,
             .unmodified_argmax = sampler.config().can_use_unmodified_argmax()} {
   }
 
   DsparkSamplerBridge(const DsparkSamplerBridge&) = delete;
   DsparkSamplerBridge& operator=(const DsparkSamplerBridge&) = delete;
 
-  [[nodiscard]] const ds41_dspark_sampler* hook() const { return &hook_; }
+  [[nodiscard]] const md41_dspark_sampler* hook() const { return &hook_; }
   [[nodiscard]] std::uint64_t rng_state() const { return working_.rng_state(); }
+
+  /// Whether the next selection is softmax sampling over the whole vocabulary:
+  /// a draw that its key decides (md41_v41_draws).
+  [[nodiscard]] static bool DrawsFromSoftmax(
+      const sampling::SamplerState& sampler) {
+    return PlainSoftmax(sampler) && !sampler.NeedsConstraintMask();
+  }
 
   /// One entry per selected token, in order, when the request asks for them.
   [[nodiscard]] const std::vector<sampling::TokenLogprobs>& logprobs() const {
@@ -65,6 +78,13 @@ public:
   }
 
 private:
+  static bool PlainSoftmax(const sampling::SamplerState& sampler) {
+    const auto& config = sampler.config();
+    return config.temperature > 0.F && config.top_k == 0 &&
+           config.top_p == 1.F && config.min_p <= 0.F &&
+           !config.penalties_enabled() && !sampler.SaveDrawState().pending;
+  }
+
   void Observe(const float* logits, std::uint32_t size, int token) {
     if (auto value = sampling::CollectLogprobs({logits, size}, token,
                                                working_.config().logprobs))
@@ -85,7 +105,7 @@ private:
   };
 
   static int Propose(void* ctx, uint32_t row,
-                     const ds41_dspark_candidates* candidates) {
+                     const md41_dspark_candidates* candidates) {
     auto& self = *static_cast<DsparkSamplerBridge*>(ctx);
     if (row >= self.proposals_.size() || candidates == nullptr)
       throw std::invalid_argument("invalid DSpark proposal position");
@@ -212,8 +232,7 @@ private:
     auto& self = *static_cast<DsparkSamplerBridge*>(ctx);
     auto& working = self.working_;
     const std::span<const float> row(logits, vocabulary_size);
-    const auto token =
-        working.Sample(row);
+    const auto token = working.Sample(row);
     self.Observe(logits, vocabulary_size, static_cast<int>(token));
     working.Accept(token);
     return static_cast<int>(token);
@@ -234,11 +253,7 @@ private:
     const auto& working = self.working_;
     const auto& config = working.config();
     self.mask_.reset();
-    const bool plain = config.temperature > 0.F && config.top_k == 0 &&
-                       config.top_p == 1.F && config.min_p <= 0.F &&
-                       !config.penalties_enabled() &&
-                       !working.SaveDrawState().pending;
-    if (!plain)
+    if (!PlainSoftmax(working))
       return 0.F;
     if (working.NeedsConstraintMask()) {
       if (working.ForcedToken())
@@ -250,6 +265,11 @@ private:
       }
     }
     return config.temperature;
+  }
+
+  static float DrawTemperature(void* ctx) {
+    const auto& working = static_cast<DsparkSamplerBridge*>(ctx)->working_;
+    return DrawsFromSoftmax(working) ? working.config().temperature : 0.F;
   }
 
   static const std::uint32_t* DeviceMask(void* ctx, std::uint32_t* words) {
@@ -270,6 +290,28 @@ private:
     static_cast<DsparkSamplerBridge*>(ctx)->working_.SetRngState(state);
   }
 
+  // A token the peer rank drew from `logits`: what Sample records.
+  static void Adopt(void* ctx, const float* logits,
+                    std::uint32_t vocabulary_size, int token) {
+    auto& self = *static_cast<DsparkSamplerBridge*>(ctx);
+    self.Observe(logits, vocabulary_size, token);
+    self.working_.Accept(static_cast<sampling::TokenId>(token));
+  }
+
+  static int Failure(void*) {
+    try {
+      throw;
+    } catch (const sampling::ConstraintRuntimeError&) {
+      return 2;
+    } catch (...) {
+      return 1;
+    }
+  }
+
+  [[noreturn]] static void Raise(void*, const char* message) {
+    throw sampling::ConstraintRuntimeError(message);
+  }
+
   static bool TryAcceptArgmax(void* ctx, int token) {
     auto& working = static_cast<DsparkSamplerBridge*>(ctx)->working_;
     if (token < 0 ||
@@ -284,9 +326,9 @@ private:
   std::shared_ptr<const sampling::TokenBitmask> mask_;
   std::vector<sampling::TokenLogprobs> logprobs_;
   std::array<Proposal, 16> proposals_{};
-  ds41_dspark_sampler hook_;
+  md41_dspark_sampler hook_;
 };
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_DSPARK_SAMPLER_HPP_

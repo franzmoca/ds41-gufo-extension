@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "ds41_v41.h"
+#include "tests/support/parallel_for.hpp"
 
 namespace {
 
@@ -39,7 +40,7 @@ T* Device(const std::vector<T>& host) {
 int g_format_errors = 0;
 
 /* The stored FP4 row format decoded on the host, as documented with
- * ds41_fp4_rows. */
+ * md41_fp4_rows. */
 float HostFp4(const std::vector<uint8_t>& codes,
               const std::vector<uint8_t>& scales, std::size_t i, uint32_t block,
               bool e4m3) {
@@ -58,18 +59,18 @@ float HostFp4(const std::vector<uint8_t>& codes,
   return (c & 8u ? -kE2m1[c & 7u] : kE2m1[c & 7u]) * scale;
 }
 
-/* Packs v as FP4 rows with ds41_v41_fp4_store, replaces v by the values of
- * ds41_v41_fp4_fake_quant (the reference), and counts in g_format_errors
+/* Packs v as FP4 rows with md41_v41_fp4_store, replaces v by the values of
+ * md41_v41_fp4_fake_quant (the reference), and counts in g_format_errors
  * the values whose host decoding of the packed bytes differs from them. */
-ds41_fp4_rows Fp4(std::vector<float>& v, uint32_t block, bool e4m3,
+md41_fp4_rows Fp4(std::vector<float>& v, uint32_t block, bool e4m3,
                   uint8_t** codes_out, uint8_t** scales_out) {
   std::vector<uint8_t> codes(v.size() / 2), scales(v.size() / block);
   float* x = Device(v);
   uint8_t* dcodes = Device(codes);
   uint8_t* dscales = Device(scales);
   if (!x || !dcodes || !dscales ||
-      ds41_v41_fp4_store(x, dcodes, dscales, (uint32_t)v.size(), block, e4m3) ||
-      ds41_v41_fp4_fake_quant(x, (uint32_t)v.size(), block, e4m3) ||
+      md41_v41_fp4_store(x, dcodes, dscales, (uint32_t)v.size(), block, e4m3) ||
+      md41_v41_fp4_fake_quant(x, (uint32_t)v.size(), block, e4m3) ||
       hipDeviceSynchronize() != hipSuccess) {
     g_format_errors++;
   }
@@ -87,7 +88,7 @@ ds41_fp4_rows Fp4(std::vector<float>& v, uint32_t block, bool e4m3,
   return {dcodes, dscales};
 }
 
-/* The FP8 rounding of ds41_v41_rope_fp8 on 32-value blocks. */
+/* The FP8 rounding of md41_v41_rope_fp8 on 32-value blocks. */
 void HostFp8(float* v) {
   float amax = 0.0f;
   for (int i = 0; i < 32; i++)
@@ -109,7 +110,7 @@ void HostFp8(float* v) {
 }
 
 /* Rotates the tail kRope values of a row at position pos as
- * ds41_v41_rope_tail does (inverse: the opposite angle). */
+ * md41_v41_rope_tail does (inverse: the opposite angle). */
 void HostRope(float* row, const std::vector<float>& freq, uint32_t pos,
               bool inverse) {
   for (uint32_t i = 0; i < kRope / 2; i++) {
@@ -146,7 +147,7 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
     comp[i] *=
         (i / kDim) % 3 == 0 ? 1.0f : ((i / kDim) % 3 == 1 ? 1e-3f : 30.0f);
   uint8_t *dcodes = nullptr, *dscales = nullptr;
-  const ds41_fp4_rows dcomp = Fp4(comp, 16, true, &dcodes, &dscales);
+  const md41_fp4_rows dcomp = Fp4(comp, 16, true, &dcodes, &dscales);
   const auto sinks = fill(kHeads, 1.0f);
   std::vector<uint32_t> idx((std::size_t)n * kTopK, 0);
   for (uint32_t t = 0; t < n; t++) {
@@ -176,10 +177,10 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
   (void)hipMalloc(&dtable, sizeof(float) * n * kRope);
   const float scale = 1.0f / std::sqrt((float)kDim);
   const bool matrix = !(n < DS41_V41_ATTN_SPLIT_TOKENS || split);
-  int rc = ds41_v41_attention(
+  int rc = md41_v41_attention(
       dq, dring, dchunk, kWindow, floor, dcomp, didx, kTopK, ratio, dsinks,
       dout, nullptr, matrix ? nullptr : dpartial, pos0, n, kHeads, kDim, scale,
-      rope ? dfreq : nullptr, kRope, dtable);
+      rope ? dfreq : nullptr, kRope, dtable, nullptr);
   std::vector<float> out((std::size_t)n * kHeads * kDim);
   (void)hipDeviceSynchronize();
   (void)hipMemcpy(out.data(), dout, out.size() * sizeof(float),
@@ -191,12 +192,13 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
     float* dq_rot = Device(q);
     float* dsep = nullptr;
     (void)hipMalloc(&dsep, sizeof(float) * out.size());
-    rc = ds41_v41_rope_tail(dq_rot, n * kHeads, kDim, kRope, dfreq, pos0,
+    rc = md41_v41_rope_tail(dq_rot, n * kHeads, kDim, kRope, dfreq, pos0,
                             kHeads, 1, 0) ||
-         ds41_v41_attention(dq_rot, dring, dchunk, kWindow, floor, dcomp, didx,
+         md41_v41_attention(dq_rot, dring, dchunk, kWindow, floor, dcomp, didx,
                             kTopK, ratio, dsinks, dsep, nullptr, dpartial, pos0,
-                            n, kHeads, kDim, scale, nullptr, kRope, dtable) ||
-         ds41_v41_rope_fp8(dsep, n * kHeads, kDim, kRope, dfreq, pos0, kHeads,
+                            n, kHeads, kDim, scale, nullptr, kRope, dtable,
+                            nullptr) ||
+         md41_v41_rope_fp8(dsep, n * kHeads, kDim, kRope, dfreq, pos0, kHeads,
                            1, 1);
     std::vector<float> sep(out.size());
     (void)hipDeviceSynchronize();
@@ -210,14 +212,44 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
     (void)hipFree(dq_rot);
     (void)hipFree(dsep);
   }
+  /* Storing the chunk's rows in the ring (ring_store) leaves the output's
+   * bits and puts row t at slot (pos0 + t) % window. */
+  if (rc == 0 && n <= kWindow && kDim == 512) {
+    float* dq2 = Device(q);
+    float* dring2 = Device(ring);
+    float* dout2 = nullptr;
+    (void)hipMalloc(&dout2, sizeof(float) * out.size());
+    rc = md41_v41_attention(
+        dq2, dring2, dchunk, kWindow, floor, dcomp, didx, kTopK, ratio, dsinks,
+        dout2, nullptr, matrix ? nullptr : dpartial, pos0, n, kHeads, kDim,
+        scale, rope ? dfreq : nullptr, kRope, dtable, dring2);
+    std::vector<float> got(out.size()), got_ring(ring.size());
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(got.data(), dout2, got.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_ring.data(), dring2, got_ring.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    std::vector<float> want_ring = ring;
+    for (uint32_t t = 0; t < n; t++)
+      std::memcpy(&want_ring[(std::size_t)((pos0 + t) % kWindow) * kDim],
+                  &chunk[(std::size_t)t * kDim], kDim * sizeof(float));
+    if (rc == 0 &&
+        (std::memcmp(got.data(), out.data(), out.size() * sizeof(float)) != 0 ||
+         got_ring != want_ring)) {
+      std::printf("attention n=%u: ring store differs\n", n);
+      rc = 1;
+    }
+    for (float* p : {dq2, dring2, dout2})
+      (void)hipFree(p);
+  }
   /* The matrix-core form's FP16 output is its FP32 output rounded. */
   if (rc == 0 && matrix) {
     uint16_t* dhalf = nullptr;
     (void)hipMalloc(&dhalf, sizeof(uint16_t) * out.size());
-    rc = ds41_v41_attention(dq, dring, dchunk, kWindow, floor, dcomp, didx,
+    rc = md41_v41_attention(dq, dring, dchunk, kWindow, floor, dcomp, didx,
                             kTopK, ratio, dsinks, nullptr, dhalf, nullptr, pos0,
                             n, kHeads, kDim, scale, rope ? dfreq : nullptr,
-                            kRope, dtable);
+                            kRope, dtable, nullptr);
     std::vector<uint16_t> half(out.size());
     (void)hipMemcpy(half.data(), dhalf, half.size() * sizeof(uint16_t),
                     hipMemcpyDeviceToHost);
@@ -228,6 +260,41 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
         rc = 1;
       }
   }
+  /* Q as DS41_V41_DENSE_OUT_QROPE heads (FP16 except the rope floats) gives
+   * the FP32 rows' output bit for bit. */
+  if (rc == 0 && matrix && kDim == 512 && kRope == 64) {
+    constexpr uint32_t kHalfDims = kDim - kRope;
+    std::vector<uint8_t> mixed((std::size_t)n * kHeads *
+                               DS41_V41_QROPE_HEAD_BYTES);
+    for (std::size_t head = 0; head < (std::size_t)n * kHeads; head++) {
+      uint8_t* dst = mixed.data() + head * DS41_V41_QROPE_HEAD_BYTES;
+      const float* src = q.data() + head * kDim;
+      for (uint32_t d = 0; d < kHalfDims; d++) {
+        const uint16_t bits =
+            std::bit_cast<uint16_t>(static_cast<_Float16>(src[d]));
+        std::memcpy(dst + d * 2, &bits, 2);
+      }
+      std::memcpy(dst + kHalfDims * 2, src + kHalfDims, kRope * sizeof(float));
+    }
+    auto* dmixed = Device(mixed);
+    float* dqr = nullptr;
+    (void)hipMalloc(&dqr, sizeof(float) * out.size());
+    rc = md41_v41_attention_qrope(dmixed, dring, dchunk, kWindow, floor, dcomp,
+                                  didx, kTopK, ratio, dsinks, dqr, nullptr,
+                                  pos0, n, kHeads, kDim, scale,
+                                  rope ? dfreq : nullptr, kRope, dtable);
+    std::vector<float> got(out.size());
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(got.data(), dqr, got.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    if (rc == 0 &&
+        std::memcmp(got.data(), out.data(), out.size() * sizeof(float)) != 0) {
+      std::printf("attention n=%u: QROPE input differs\n", n);
+      rc = 1;
+    }
+    (void)hipFree(dmixed);
+    (void)hipFree(dqr);
+  }
   for (void* p : {(void*)dq, (void*)dring, (void*)dchunk, (void*)dcodes,
                   (void*)dscales, (void*)dsinks, (void*)didx, (void*)dpartial,
                   (void*)dout, (void*)dfreq, (void*)dtable})
@@ -235,8 +302,12 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
   if (rc != 0)
     return INFINITY;
 
-  double worst = 0.0;
-  for (uint32_t t = 0; t < n; t++) {
+  /* The reference rows run on worker threads, one (token, head) each; the
+   * error sums then fold them in the serial order. */
+  std::vector<float> want_rows(out.size());
+  gufo::test::ParallelFor((std::size_t)n * kHeads, [&](std::size_t item) {
+    const uint32_t t = (uint32_t)(item / kHeads);
+    const uint32_t h = (uint32_t)(item % kHeads);
     const uint32_t p = pos0 + t;
     const uint32_t lo =
         std::max(p + 1 > kWindow ? p + 1 - kWindow : 0, std::min(floor, p));
@@ -249,40 +320,45 @@ double Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t comp_rows,
     for (uint32_t j = 0; j < len; j++)
       keys.push_back(
           &comp[(std::size_t)idx[(std::size_t)t * kTopK + j] * kDim]);
+    std::vector<float> qrot(&q[((std::size_t)t * kHeads + h) * kDim],
+                            &q[((std::size_t)t * kHeads + h + 1) * kDim]);
+    if (rope)
+      HostRope(qrot.data(), freq, p, false);
+    const float* qh = qrot.data();
+    std::vector<double> s(keys.size());
+    double m = sinks[h];
+    for (std::size_t j = 0; j < keys.size(); j++) {
+      double dot = 0.0;
+      for (uint32_t d = 0; d < kDim; d++)
+        dot += (double)qh[d] * keys[j][d];
+      s[j] = dot * scale;
+      m = std::max(m, s[j]);
+    }
+    double den = std::exp(sinks[h] - m);
+    for (auto& v : s)
+      den += (v = std::exp(v - m));
+    /* Keys outer, one sum per dimension: each sum keeps its key order. */
+    std::vector<double> want(kDim, 0.0);
+    for (std::size_t j = 0; j < keys.size(); j++)
+      for (uint32_t d = 0; d < kDim; d++)
+        want[d] += s[j] * keys[j][d];
+    float* o = &want_rows[((std::size_t)t * kHeads + h) * kDim];
+    for (uint32_t d = 0; d < kDim; d++)
+      o[d] = (float)(want[d] / den);
+    if (rope) {
+      HostRope(o, freq, p, true);
+      for (uint32_t d = 0; d < kDim; d += 32)
+        HostFp8(&o[d]);
+    }
+  });
+  double worst = 0.0;
+  for (uint32_t t = 0; t < n; t++) {
     double err = 0.0, ref = 0.0;
     for (uint32_t h = 0; h < kHeads; h++) {
-      std::vector<float> qrot(&q[((std::size_t)t * kHeads + h) * kDim],
-                              &q[((std::size_t)t * kHeads + h + 1) * kDim]);
-      if (rope)
-        HostRope(qrot.data(), freq, p, false);
-      const float* qh = qrot.data();
-      std::vector<double> s(keys.size());
-      double m = sinks[h];
-      for (std::size_t j = 0; j < keys.size(); j++) {
-        double dot = 0.0;
-        for (uint32_t d = 0; d < kDim; d++)
-          dot += (double)qh[d] * keys[j][d];
-        s[j] = dot * scale;
-        m = std::max(m, s[j]);
-      }
-      double den = std::exp(sinks[h] - m);
-      for (auto& v : s)
-        den += (v = std::exp(v - m));
-      std::vector<float> o(kDim);
       for (uint32_t d = 0; d < kDim; d++) {
-        double want = 0.0;
-        for (std::size_t j = 0; j < keys.size(); j++)
-          want += s[j] * keys[j][d];
-        o[d] = (float)(want / den);
-      }
-      if (rope) {
-        HostRope(o.data(), freq, p, true);
-        for (uint32_t d = 0; d < kDim; d += 32)
-          HostFp8(&o[d]);
-      }
-      for (uint32_t d = 0; d < kDim; d++) {
-        const double want = o[d];
-        const double got = out[((std::size_t)t * kHeads + h) * kDim + d];
+        const std::size_t at = ((std::size_t)t * kHeads + h) * kDim + d;
+        const double want = want_rows[at];
+        const double got = out[at];
         if (!std::isfinite(got))
           return INFINITY;
         err += (got - want) * (got - want);
@@ -310,12 +386,12 @@ double IndexerCase(uint32_t pos0, uint32_t n, uint32_t ratio,
   const float scale = 0.0625f;
   float* d_q = Device(q);
   uint8_t *d_codes = nullptr, *d_scales = nullptr;
-  const ds41_fp4_rows d_keys = Fp4(keys, 32, false, &d_codes, &d_scales);
+  const md41_fp4_rows d_keys = Fp4(keys, 32, false, &d_codes, &d_scales);
   float* d_w = Device(w);
   float* d_score = nullptr;
   (void)hipMalloc(&d_score, (std::size_t)n * stride * sizeof(float));
   if (!d_q || !d_codes || !d_w || !d_score ||
-      ds41_v41_indexer_score(d_q, d_keys, d_w, scale, d_score, stride, pos0, n,
+      md41_v41_indexer_score(d_q, d_keys, d_w, scale, d_score, stride, pos0, n,
                              ratio, heads, dim) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "indexer launch failed\n");
@@ -350,7 +426,7 @@ double IndexerCase(uint32_t pos0, uint32_t n, uint32_t ratio,
   return worst;
 }
 
-/* ds41_v41_q_kv_norm against ds41_v41_rms_norm and ds41_v41_rope_fp8 (the
+/* md41_v41_q_kv_norm against md41_v41_rms_norm and md41_v41_rope_fp8 (the
  * same loops, so identical values; the tolerance only admits reassociation
  * under fast-math, well below an FP8 step); returns the largest absolute
  * difference, or infinity if the FP16 copy of qr is not exactly the rounded
@@ -375,10 +451,10 @@ double QkvNormCase(uint32_t pos0, uint32_t n, std::mt19937& rng) {
     (void)hipMalloc(&kvn[i], kv.size() * sizeof(float));
   }
   const float eps = 1e-6f;
-  if (ds41_v41_rms_norm(d_qa, d_qw, qr[0], n, q_dim, eps) ||
-      ds41_v41_rms_norm(d_kv, d_kw, kvn[0], n, kv_dim, eps) ||
-      ds41_v41_rope_fp8(kvn[0], n, kv_dim, rope, d_freq, pos0, 1, 1, 0) ||
-      ds41_v41_q_kv_norm(d_qa, d_qw, qr[1], qr_half, q_dim, d_kv, d_kw, kvn[1],
+  if (md41_v41_rms_norm(d_qa, d_qw, qr[0], n, q_dim, eps) ||
+      md41_v41_rms_norm(d_kv, d_kw, kvn[0], n, kv_dim, eps) ||
+      md41_v41_rope_fp8(kvn[0], n, kv_dim, rope, d_freq, pos0, 1, 1, 0) ||
+      md41_v41_q_kv_norm(d_qa, d_qw, qr[1], qr_half, q_dim, d_kv, d_kw, kvn[1],
                          kv_dim, rope, d_freq, pos0, n, eps) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "q kv norm launch failed\n");
@@ -433,8 +509,8 @@ bool Bf16NarrowCase(uint32_t rows, uint32_t k, uint32_t n, std::mt19937& rng) {
   (void)hipMalloc(&wide, (std::size_t)kWide * rows * sizeof(float));
   (void)hipMalloc(&narrow, (std::size_t)n * rows * sizeof(float));
   bool ok = dw && dx && wide && narrow &&
-            ds41_v41_matmul_bf16(dw, dx, wide, rows, k, kWide) == 0 &&
-            ds41_v41_matmul_bf16(dw, dx, narrow, rows, k, n) == 0 &&
+            md41_v41_matmul_bf16(dw, dx, wide, rows, k, kWide) == 0 &&
+            md41_v41_matmul_bf16(dw, dx, narrow, rows, k, n) == 0 &&
             hipDeviceSynchronize() == hipSuccess;
   std::vector<float> a((std::size_t)n * rows), b(a.size());
   if (ok)
@@ -450,7 +526,7 @@ bool Bf16NarrowCase(uint32_t rows, uint32_t k, uint32_t n, std::mt19937& rng) {
   return ok;
 }
 
-/* ds41_v41_matmul_bf16 (rows x k BF16 weights, n FP32 tokens) against
+/* md41_v41_matmul_bf16 (rows x k BF16 weights, n FP32 tokens) against
  * double precision; returns the worst error relative to the largest output
  * magnitude of a token. The batched form splits the activations into three
  * exact bfloat16 terms, so it stays at FP32 accumulation error. */
@@ -473,7 +549,7 @@ double Bf16MatmulCase(uint32_t rows, uint32_t k, uint32_t n,
   float* dx = Device(x);
   float* dout = nullptr;
   (void)hipMalloc(&dout, (std::size_t)n * rows * sizeof(float));
-  if (!dw || !dx || !dout || ds41_v41_matmul_bf16(dw, dx, dout, rows, k, n) ||
+  if (!dw || !dx || !dout || md41_v41_matmul_bf16(dw, dx, dout, rows, k, n) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "bf16 matmul launch failed\n");
     return INFINITY;
@@ -507,32 +583,64 @@ double Bf16MatmulCase(uint32_t rows, uint32_t k, uint32_t n,
 
 }  // namespace
 
-/* Times the attention of n tokens at pos0 (ratio 0, 1 or 2, top-k rows
- * drawn at random per token); returns the mean milliseconds per call. */
-double Bench(uint32_t pos0, uint32_t n, uint32_t ratio, bool rope,
-             std::mt19937& rng) {
+/* Times a prompt pass's attention of n tokens at pos0 as the decoder runs it
+ * (ratio 0, 1 or 2; DS41_V41_DENSE_OUT_QROPE heads, both rotations, FP16
+ * output) on random rows, each token's top-k rows in ascending order; returns
+ * the mean milliseconds per call and the FNV-1a hash of the output, for
+ * comparing kernel builds. */
+double Bench(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t heads,
+             std::mt19937& rng, uint64_t* hash) {
+  constexpr std::size_t kPattern = 1u << 20;  // random floats, repeated
+  std::normal_distribution<float> normal;
+  std::vector<float> pattern(kPattern);
+  for (auto& v : pattern)
+    v = normal(rng);
+  const auto floats = [&](std::size_t count, float scale) {
+    std::vector<float> v(count);
+    for (std::size_t i = 0; i < count; i++)
+      v[i] = pattern[(i + i / kPattern * 7919) % kPattern] * scale;
+    return v;
+  };
   const uint32_t comp_rows = ratio ? (pos0 + n) / ratio : 0;
-  std::vector<float> q((std::size_t)n * kHeads * kDim, 0.01f);
-  std::vector<float> ring((std::size_t)kWindow * kDim, 0.5f);
-  std::vector<float> chunk((std::size_t)n * kDim, 0.5f);
+  constexpr uint32_t kHalfDims = kDim - kRope;
+  std::vector<uint8_t> q((std::size_t)n * heads * DS41_V41_QROPE_HEAD_BYTES);
+  for (std::size_t head = 0; head < (std::size_t)n * heads; head++) {
+    uint8_t* dst = q.data() + head * DS41_V41_QROPE_HEAD_BYTES;
+    const float* src = &pattern[head * 977 % (kPattern - kDim)];
+    for (uint32_t d = 0; d < kHalfDims; d++) {
+      const uint16_t bits =
+          std::bit_cast<uint16_t>(static_cast<_Float16>(src[d] * 0.08f));
+      std::memcpy(dst + d * 2, &bits, 2);
+    }
+    for (uint32_t d = 0; d < kRope; d++) {
+      const float v = src[kHalfDims + d] * 0.08f;
+      std::memcpy(dst + kHalfDims * 2 + d * 4, &v, 4);
+    }
+  }
+  const auto ring = floats((std::size_t)kWindow * kDim, 1.0f);
+  const auto chunk = floats((std::size_t)n * kDim, 1.0f);
   std::vector<uint8_t> codes((std::size_t)std::max(comp_rows, 1u) * kDim / 2);
-  std::vector<uint8_t> scales((std::size_t)std::max(comp_rows, 1u) * kDim / 16,
-                              0x38);
+  std::vector<uint8_t> scales((std::size_t)std::max(comp_rows, 1u) * kDim / 16);
   for (auto& c : codes)
     c = static_cast<uint8_t>(rng());
+  for (auto& c : scales)
+    c = static_cast<uint8_t>(0x28 + rng() % 16);  // 2^-2 .. 2^-1
   std::vector<uint32_t> idx((std::size_t)n * kTopK, 0);
   std::vector<uint32_t> rows(comp_rows);
   for (uint32_t t = 0; t < n; t++) {
     const uint32_t len = ratio ? (pos0 + t + 1) / ratio : 0;
     for (uint32_t j = 0; j < len; j++)
       rows[j] = j;
-    std::shuffle(rows.begin(), rows.begin() + len, rng);
-    for (uint32_t j = 0; j < std::min(len, kTopK); j++)
-      idx[(std::size_t)t * kTopK + j] = rows[j];
+    const uint32_t take = std::min(len, kTopK);
+    for (uint32_t j = 0; j < take; j++)
+      std::swap(rows[j], rows[j + rng() % (len - j)]);
+    std::sort(rows.begin(), rows.begin() + take);
+    std::copy_n(rows.begin(), take, idx.begin() + (std::ptrdiff_t)t * kTopK);
   }
-  std::vector<float> sinks(kHeads, 0.0f), freq(32);
-  for (uint32_t i = 0; i < 32; i++)
-    freq[i] = std::pow(10000.0f, -(float)i / 32.0f);
+  const auto sinks = floats(heads, 1.0f);
+  std::vector<float> freq(kRope / 2);
+  for (uint32_t i = 0; i < kRope / 2; i++)
+    freq[i] = std::pow(10000.0f, -(float)i / (float)(kRope / 2));
   auto* dq = Device(q);
   auto* dring = Device(ring);
   auto* dchunk = Device(chunk);
@@ -541,22 +649,23 @@ double Bench(uint32_t pos0, uint32_t n, uint32_t ratio, bool rope,
   auto* didx = Device(idx);
   auto* dsinks = Device(sinks);
   auto* dfreq = Device(freq);
-  float *dout = nullptr, *dtable = nullptr;
-  (void)hipMalloc(&dout, sizeof(float) * n * kHeads * kDim);
-  (void)hipMalloc(&dtable, sizeof(float) * n * 64);
-  const float scale = 1.0f / std::sqrt((float)kDim);
-  auto run = [&] {
-    return ds41_v41_attention(dq, dring, dchunk, kWindow, 0, {dcodes, dscales},
-                              didx, kTopK, ratio, dsinks, dout, nullptr,
-                              nullptr, pos0, n, kHeads, kDim, scale,
-                              rope ? dfreq : nullptr, 64, dtable);
+  const std::size_t values = (std::size_t)n * heads * kDim;
+  uint16_t* dout = nullptr;
+  float* dtable = nullptr;
+  (void)hipMalloc(&dout, sizeof(uint16_t) * values);
+  (void)hipMalloc(&dtable, sizeof(float) * n * kRope);
+  const auto run = [&] {
+    return md41_v41_attention_qrope(
+        dq, dring, dchunk, kWindow, 0, {dcodes, dscales}, didx, kTopK, ratio,
+        dsinks, nullptr, dout, pos0, n, heads, kDim,
+        1.0f / std::sqrt((float)kDim), dfreq, kRope, dtable);
   };
   double ms = INFINITY;
   if (run() == 0 && hipDeviceSynchronize() == hipSuccess) {
     hipEvent_t start, stop;
     (void)hipEventCreate(&start);
     (void)hipEventCreate(&stop);
-    constexpr int kReps = 5;
+    constexpr int kReps = 20;
     (void)hipEventRecord(start);
     for (int i = 0; i < kReps; i++)
       (void)run();
@@ -565,6 +674,12 @@ double Bench(uint32_t pos0, uint32_t n, uint32_t ratio, bool rope,
     float total = 0.0f;
     (void)hipEventElapsedTime(&total, start, stop);
     ms = total / kReps;
+    std::vector<uint16_t> out(values);
+    (void)hipMemcpy(out.data(), dout, values * sizeof(uint16_t),
+                    hipMemcpyDeviceToHost);
+    *hash = 1469598103934665603ull;
+    for (const uint16_t v : out)
+      *hash = (*hash ^ v) * 1099511628211ull;
   }
   for (void* p :
        {(void*)dq, (void*)dring, (void*)dchunk, (void*)dcodes, (void*)dscales,
@@ -596,7 +711,7 @@ double DsparkCase(uint32_t first, uint32_t n_ring, uint32_t n_block,
   float* dsinks = Device(sinks);
   float* dout = Device(out);
   const float scale = 1.0f / std::sqrt((float)kDim);
-  if (ds41_v41_dspark_attention(dq, dring, first, n_ring, kWindow, dblock,
+  if (md41_v41_dspark_attention(dq, dring, first, n_ring, kWindow, dblock,
                                 n_block, dsinks, dout, kHeads, kDim, scale) ||
       hipMemcpy(out.data(), dout, out.size() * sizeof(float),
                 hipMemcpyDeviceToHost) != hipSuccess)
@@ -638,6 +753,84 @@ double DsparkCase(uint32_t first, uint32_t n_ring, uint32_t n_block,
   return err / norm;
 }
 
+double DsparkRopeBatchCase(std::mt19937& rng) {
+  constexpr uint32_t kHeads = 32;
+  constexpr uint32_t kDim = 512;
+  constexpr uint32_t kRope = 64;
+  constexpr uint32_t kWindow = 128;
+  constexpr uint32_t kRows = 5;
+  constexpr uint32_t kJobs = 3;
+  const uint32_t firsts[kJobs] = {1743, 0, 60};
+  const uint32_t n_rings[kJobs] = {128, 3, 61};
+  const uint32_t pos0s[kJobs] = {1871, 3, 121};
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto fill = [&](std::size_t n, float scale) {
+    std::vector<float> v(n);
+    for (float& x : v)
+      x = scale * dist(rng);
+    return v;
+  };
+  const std::vector<float> q =
+      fill((std::size_t)kJobs * kRows * kHeads * kDim, 0.05f);
+  const std::vector<float> ring =
+      fill((std::size_t)kJobs * kWindow * kDim, 1.0f);
+  const std::vector<float> block =
+      fill((std::size_t)kJobs * kRows * kDim, 1.0f);
+  const std::vector<float> sinks = fill(kHeads, 1.0f);
+  std::vector<float> freq(kRope / 2);
+  for (uint32_t i = 0; i < kRope / 2; i++)
+    freq[i] = std::pow(10000.0f, -2.0f * (float)i / (float)kRope);
+
+  float* dq_ref = Device(q);
+  float* dq_bat = Device(q);
+  float* dring = Device(ring);
+  float* dblock = Device(block);
+  float* dsinks = Device(sinks);
+  float* dfreq = Device(freq);
+  std::vector<float> out_ref(q.size(), 0.0f);
+  std::vector<float> out_bat(q.size(), 0.0f);
+  float* dout_ref = Device(out_ref);
+  float* dout_bat = Device(out_bat);
+  const float scale = 1.0f / std::sqrt((float)kDim);
+  const std::size_t q_stride = (std::size_t)kRows * kHeads * kDim;
+  md41_dspark_attn_job jobs[kJobs];
+  for (uint32_t j = 0; j < kJobs; j++) {
+    float* qj = dq_ref + j * q_stride;
+    float* oj = dout_ref + j * q_stride;
+    const float* rj = dring + (std::size_t)j * kWindow * kDim;
+    const float* bj = dblock + (std::size_t)j * kRows * kDim;
+    if (md41_v41_rope_tail(qj, kRows * kHeads, kDim, kRope, dfreq, pos0s[j],
+                           kHeads, 1, 0) ||
+        md41_v41_dspark_attention(qj, rj, firsts[j], n_rings[j], kWindow, bj,
+                                  kRows, dsinks, oj, kHeads, kDim, scale) ||
+        md41_v41_rope_fp8(oj, kRows * kHeads, kDim, kRope, dfreq, pos0s[j],
+                          kHeads, 1, 1))
+      return 1.0;
+    jobs[j] = {dq_bat + j * q_stride,
+               rj,
+               bj,
+               dout_bat + j * q_stride,
+               dfreq,
+               firsts[j],
+               n_rings[j],
+               pos0s[j]};
+  }
+  if (md41_v41_dspark_attention_rope_batch(jobs, kJobs, kWindow, kRows, dsinks,
+                                           kHeads, kDim, kRope, scale) ||
+      hipMemcpy(out_ref.data(), dout_ref, out_ref.size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(out_bat.data(), dout_bat, out_bat.size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess)
+    return 1.0;
+  for (float* p :
+       {dq_ref, dq_bat, dring, dblock, dsinks, dfreq, dout_ref, dout_bat})
+    (void)hipFree(p);
+  double max_diff = 0.0;
+  for (std::size_t i = 0; i < out_ref.size(); i++)
+    max_diff = std::max(max_diff, std::abs((double)out_bat[i] - out_ref[i]));
+  return max_diff;
+}
+
 /* hc mean into a strided row, and the biased argmax: first index of the
  * largest finite sum, non-finite values skipped, -1 when none is finite. */
 bool DsparkHelpers(std::mt19937& rng) {
@@ -649,7 +842,7 @@ bool DsparkHelpers(std::mt19937& rng) {
   std::vector<float> out(kRows * kStride, 0.0f);
   float* dh = Device(h);
   float* dout = Device(out);
-  bool ok = ds41_v41_hc_mean(dh, dout + 7, kStride, kHc, kRowDim, kRows) == 0 &&
+  bool ok = md41_v41_hc_mean(dh, dout + 7, kStride, kHc, kRowDim, kRows) == 0 &&
             hipMemcpy(out.data(), dout, out.size() * sizeof(float),
                       hipMemcpyDeviceToHost) == hipSuccess;
   for (uint32_t t = 0; t < kRows && ok; t++)
@@ -678,8 +871,8 @@ bool DsparkHelpers(std::mt19937& rng) {
   int32_t* dtokens = Device(tokens);
   std::vector<float> none(16, NAN);
   float* dnone = Device(none);
-  ok = ok && ds41_v41_argmax_bias(dx, dbias, n, dtokens, 1) == 0 &&
-       ds41_v41_argmax_bias(dnone, nullptr, 16, dtokens, 2) == 0 &&
+  ok = ok && md41_v41_argmax_bias(dx, dbias, n, dtokens, 1) == 0 &&
+       md41_v41_argmax_bias(dnone, nullptr, 16, dtokens, 2) == 0 &&
        hipMemcpy(tokens.data(), dtokens, tokens.size() * sizeof(int32_t),
                  hipMemcpyDeviceToHost) == hipSuccess;
   for (void* p : {(void*)dx, (void*)dbias, (void*)dtokens, (void*)dnone})
@@ -688,6 +881,58 @@ bool DsparkHelpers(std::mt19937& rng) {
       "dspark hc mean %s, argmax %d (expect 5000), none %d (expect -1)\n",
       ok ? "exact" : "MISMATCH", tokens[1], tokens[2]);
   return ok && tokens[1] == 5000 && tokens[2] == -1 && tokens[0] == -2;
+}
+
+/* Device argmax rows against the host's first finite maximum
+ * (md41_sample_argmax): ties at both ends of a row, non-finite values, a row
+ * with none finite, and enough rows to share one launch. */
+bool ArgmaxRows(std::mt19937& rng) {
+  constexpr uint32_t kN = 129280, kRows = 9;
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<float> x((std::size_t)kRows * kN);
+  for (float& v : x)
+    v = dist(rng);
+  const auto row = [&](uint32_t r) { return x.data() + (std::size_t)r * kN; };
+  row(0)[3] = 9.0f;
+  row(0)[kN - 1] = 9.0f;
+  row(1)[kN - 1] = 50.0f;
+  row(1)[7] = INFINITY;
+  row(2)[0] = 30.0f;
+  row(2)[1] = NAN;
+  std::fill_n(row(3), kN, NAN);
+  row(4)[64 * 256] = 12.0f;
+  row(4)[64 * 256 - 1] = 12.0f;
+  for (uint32_t i = 0; i < kN; i++)
+    row(5)[i] = -1.0f - (float)(i % 1000) * 1e-3f;
+  row(6)[100] = -0.0f;
+  std::fill_n(row(6), kN, -INFINITY);
+  row(6)[100] = -0.0f;
+  row(6)[90] = 0.0f;
+  float* dx = Device(x);
+  int32_t* dt = Device(std::vector<int32_t>(kRows, -2));
+  std::vector<int32_t> got(kRows, -2);
+  bool ok = true;
+  for (uint32_t rows : {1u, kRows})
+    ok = ok && md41_v41_argmax_rows(dx, kN, rows, dt) == 0 &&
+         hipMemcpy(got.data(), dt, rows * sizeof(int32_t),
+                   hipMemcpyDeviceToHost) == hipSuccess;
+  bool same = ok;
+  for (uint32_t r = 0; r < kRows; r++) {
+    int want = -1;
+    float best = -INFINITY;
+    for (uint32_t i = 0; i < kN; i++)
+      if (std::isfinite(row(r)[i]) && row(r)[i] > best) {
+        best = row(r)[i];
+        want = (int)i;
+      }
+    same = same && got[r] == want;
+    if (got[r] != want)
+      std::printf("argmax row %u: %d, host %d\n", r, got[r], want);
+  }
+  (void)hipFree(dx);
+  (void)hipFree(dt);
+  std::printf("argmax rows: %s\n", same ? "identical" : "MISMATCH");
+  return same;
 }
 
 /* F16 weights (the Markov tables) give the same sums as their exact F32
@@ -714,10 +959,10 @@ bool F16Matmul(std::mt19937& rng) {
   float* drow_ref = Device(row_ref);
   int32_t* dtoken = Device(token);
   bool ok =
-      ds41_v41_matmul_f16((const uint16_t*)dw16, dx, da, kRows, kK, kN) == 0 &&
-      ds41_v41_matmul_f32(dw32, dx, db, kRows, kK, kN) == 0 &&
-      ds41_v41_gather_row(dw16, DS41_V41_ROW_F16, dtoken, 0, drow, kK) == 0 &&
-      ds41_v41_gather_row(dw32, DS41_V41_ROW_F32, dtoken, 0, drow_ref, kK) ==
+      md41_v41_matmul_f16((const uint16_t*)dw16, dx, da, kRows, kK, kN) == 0 &&
+      md41_v41_matmul_f32(dw32, dx, db, kRows, kK, kN) == 0 &&
+      md41_v41_gather_row(dw16, DS41_V41_ROW_F16, dtoken, 0, drow, kK) == 0 &&
+      md41_v41_gather_row(dw32, DS41_V41_ROW_F32, dtoken, 0, drow_ref, kK) ==
           0 &&
       hipMemcpy(a.data(), da, a.size() * sizeof(float),
                 hipMemcpyDeviceToHost) == hipSuccess &&
@@ -743,15 +988,16 @@ int main(int argc, char** argv) {
     std::printf("no HIP device\n");
     return 77;
   }
-  /* --bench POS0 N RATIO [ROPE]: timing only. */
+  /* --bench POS0 N RATIO [HEADS]: timing and output hash only. */
   if (argc >= 5 && !std::strcmp(argv[1], "--bench")) {
     std::mt19937 rng(7);
-    const uint32_t pos0 = (uint32_t)std::atoi(argv[2]);
-    const uint32_t n = (uint32_t)std::atoi(argv[3]);
-    const uint32_t ratio = (uint32_t)std::atoi(argv[4]);
-    const bool rope = argc >= 6 && std::atoi(argv[5]) != 0;
-    std::printf("attention pos0=%u n=%u ratio=%u rope=%d %.3f ms\n", pos0, n,
-                ratio, rope ? 1 : 0, Bench(pos0, n, ratio, rope, rng));
+    const auto arg = [&](int i) { return (uint32_t)std::atoi(argv[i]); };
+    const uint32_t heads = argc >= 6 ? arg(5) : 64;
+    uint64_t hash = 0;
+    const double ms = Bench(arg(2), arg(3), arg(4), heads, rng, &hash);
+    std::printf(
+        "attention pos0=%u n=%u ratio=%u heads=%u %.3f ms hash %016llx\n",
+        arg(2), arg(3), arg(4), heads, ms, (unsigned long long)hash);
     return 0;
   }
   struct Shape {
@@ -843,7 +1089,13 @@ int main(int argc, char** argv) {
                 c[0], c[1], c[2], e);
     ok = e < 1e-5 && ok;
   }
+  {
+    const double e = DsparkRopeBatchCase(rng);
+    std::printf("dspark attention rope batch max_abs_diff=%.2e\n", e);
+    ok = e == 0.0 && ok;
+  }
   ok = DsparkHelpers(rng) && ok;
+  ok = ArgmaxRows(rng) && ok;
   ok = F16Matmul(rng) && ok;
   std::printf("fp4 row format mismatches %d\n", g_format_errors);
   ok = g_format_errors == 0 && ok;

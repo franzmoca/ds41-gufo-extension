@@ -86,7 +86,7 @@
 #define DS41_GGML_HIP_CC_IS_PH1(cc)      (cc >= DS41_GGML_HIP_CC_PH1)
 
 
-static int ds41_ggml_hip_highest_compiled_arch(const int arch) {
+static int md41_ggml_hip_highest_compiled_arch(const int arch) {
     return arch;
 }
 
@@ -97,19 +97,19 @@ static int ds41_ggml_hip_highest_compiled_arch(const int arch) {
 #define DS41_GGML_HIP_MAX_STREAMS 8
 
 [[noreturn]]
-void ds41_ggml_hip_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
+void md41_ggml_hip_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
 
 #define DS41_HIP_CHECK_GEN(err, success, error_fn)                                      \
      do {                                                                           \
         auto err_ = (err);                                                          \
         if (err_ != (success)) {                                                    \
-            ds41_ggml_hip_error(#err, __func__, __FILE__, __LINE__, error_fn(err_));    \
+            md41_ggml_hip_error(#err, __func__, __FILE__, __LINE__, error_fn(err_));    \
         }                                                                           \
     } while (0)
 
 #define DS41_HIP_CHECK(err) DS41_HIP_CHECK_GEN(err, hipSuccess, hipGetErrorString)
 
-    static const char * ds41_hipblas_get_error_str(const hipblasStatus_t err) {
+    static const char * md41_hipblas_get_error_str(const hipblasStatus_t err) {
         switch (err) {
             case HIPBLAS_STATUS_SUCCESS: return "HIPBLAS_STATUS_SUCCESS";
             case HIPBLAS_STATUS_NOT_INITIALIZED: return "HIPBLAS_STATUS_NOT_INITIALIZED";
@@ -124,7 +124,7 @@ void ds41_ggml_hip_error(const char * stmt, const char * func, const char * file
         }
     }
 
-#define DS41_HIPBLAS_CHECK(err) DS41_HIP_CHECK_GEN(err, HIPBLAS_STATUS_SUCCESS, ds41_hipblas_get_error_str)
+#define DS41_HIPBLAS_CHECK(err) DS41_HIP_CHECK_GEN(err, HIPBLAS_STATUS_SUCCESS, md41_hipblas_get_error_str)
 
 
 
@@ -159,13 +159,13 @@ void ds41_ggml_hip_error(const char * stmt, const char * func, const char * file
 #endif // !defined(DS41_GGML_HIP_NO_FA)
 
 static bool fp16_available(const int cc) {
-    return ds41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_PASCAL ||
+    return md41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_PASCAL ||
         (DS41_GGML_HIP_CC_IS_MTHREADS(cc) && cc >= DS41_GGML_HIP_CC_PH1);
 }
 
 static bool fast_fp16_available(const int cc) {
     return DS41_GGML_HIP_CC_IS_AMD(cc) ||
-        (DS41_GGML_HIP_CC_IS_NVIDIA(cc) && fp16_available(cc) && ds41_ggml_hip_highest_compiled_arch(cc) != 610) ||
+        (DS41_GGML_HIP_CC_IS_NVIDIA(cc) && fp16_available(cc) && md41_ggml_hip_highest_compiled_arch(cc) != 610) ||
         (DS41_GGML_HIP_CC_IS_MTHREADS(cc) && fp16_available(cc));
 }
 
@@ -205,27 +205,27 @@ static bool amd_wmma_available(const int cc) {
 }
 
 static bool volta_mma_available(const int cc) {
-    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && ds41_ggml_hip_highest_compiled_arch(cc) == DS41_GGML_HIP_CC_VOLTA;
+    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && md41_ggml_hip_highest_compiled_arch(cc) == DS41_GGML_HIP_CC_VOLTA;
 }
 
 static bool turing_mma_available(const int cc) {
-    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && ds41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_TURING;
+    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && md41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_TURING;
 }
 
 static bool ampere_mma_available(const int cc) {
-    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && ds41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_AMPERE;
+    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && md41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_AMPERE;
 }
 
 static bool cp_async_available(const int cc) {
-    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && ds41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_AMPERE;
+    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && md41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_AMPERE;
 }
 
 static bool blackwell_mma_available(const int cc) {
-    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && ds41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_BLACKWELL &&
-           ds41_ggml_hip_highest_compiled_arch(cc) < DS41_GGML_HIP_CC_RUBIN;
+    return DS41_GGML_HIP_CC_IS_NVIDIA(cc) && md41_ggml_hip_highest_compiled_arch(cc) >= DS41_GGML_HIP_CC_BLACKWELL &&
+           md41_ggml_hip_highest_compiled_arch(cc) < DS41_GGML_HIP_CC_RUBIN;
 }
 
-static constexpr __device__ int ds41_ggml_hip_get_physical_warp_size() {
+static constexpr __device__ int md41_ggml_hip_get_physical_warp_size() {
 #if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
     return 64;
 #else
@@ -234,7 +234,7 @@ static constexpr __device__ int ds41_ggml_hip_get_physical_warp_size() {
 }
 
 // Maximum number of bytes that can be copied in a single instruction.
-static constexpr __device__ int ds41_ggml_hip_get_max_cpy_bytes() {
+static constexpr __device__ int md41_ggml_hip_get_max_cpy_bytes() {
     return 16;
 }
 
@@ -252,21 +252,25 @@ static __device__ void no_device_code(
 
 }
 
+#if defined(__gfx1150__)
+#define NO_DEVICE_CODE no_device_code(__FILE__, __LINE__, __FUNCTION__, 1150, "gfx1150")
+#else
 #define NO_DEVICE_CODE no_device_code(__FILE__, __LINE__, __FUNCTION__, 1151, "gfx1151")
+#endif
 
 // The compiler is always able to unroll loops if they contain continue expressions.
 // In such cases loop unrolling can still be achieved via recursion:
 template <int n>
-struct ds41_ggml_hip_unroll {
+struct md41_ggml_hip_unroll {
     template <typename Func, typename... Args>
     __device__ void operator()(const Func & f, Args... args) const {
         f(n - 1, args...);
-        ds41_ggml_hip_unroll<n - 1>{}(f, args...);
+        md41_ggml_hip_unroll<n - 1>{}(f, args...);
     }
 };
 
 template <>
-struct ds41_ggml_hip_unroll<1> {
+struct md41_ggml_hip_unroll<1> {
     template <typename Func, typename... Args>
     __device__ void operator()(const Func & f, Args... args) const {
         f(0, args...);
@@ -318,7 +322,7 @@ static __device__ __forceinline__ half2 warp_reduce_sum(half2 a) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_all(int x) {
-    if (width == ds41_ggml_hip_get_physical_warp_size()) {
+    if (width == md41_ggml_hip_get_physical_warp_size()) {
         return __all_sync(0xffffffff, x);
     } else {
 #pragma unroll
@@ -331,7 +335,7 @@ static __device__ __forceinline__ int warp_reduce_all(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ int warp_reduce_any(int x) {
-    if (width == ds41_ggml_hip_get_physical_warp_size()) {
+    if (width == md41_ggml_hip_get_physical_warp_size()) {
         return __any_sync(0xffffffff, x);
     } else {
 #pragma unroll
@@ -410,14 +414,14 @@ template <typename T, typename... Ts>
 inline constexpr bool is_any = (std::is_same_v<T, Ts> || ...);
 
 template<typename...>
-inline constexpr bool ds41_ggml_hip_dependent_false_v = false;
+inline constexpr bool md41_ggml_hip_dependent_false_v = false;
 
 template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
     static __device__ T reduce(T val) {
         if constexpr(is_any<T, float, float2, half2, int>) {
             return warp_reduce_sum(val);
         } else {
-            static_assert(ds41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce sum");
+            static_assert(md41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce sum");
         }
     }
 
@@ -431,7 +435,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::SUM, T> {
         } else if constexpr (std::is_same_v<T, int>) {
             return 0;
         } else {
-            static_assert(ds41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce sum");
+            static_assert(md41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce sum");
         }
     }
 };
@@ -441,7 +445,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
         if constexpr (is_any<T, float, half2>) {
             return warp_reduce_max(val);
         } else {
-            static_assert(ds41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce max");
+            static_assert(md41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce max");
         }
     }
 
@@ -451,7 +455,7 @@ template <typename T> struct block_reduce_policy<block_reduce_method::MAX, T> {
         } else if constexpr (std::is_same_v<T, half2>) {
             return make_half2(-INFINITY, -INFINITY);
         } else {
-            static_assert(ds41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce max");
+            static_assert(md41_ggml_hip_dependent_false_v<T>, "Unsupported type for block reduce max");
         }
     }
 };
@@ -478,7 +482,7 @@ static __device__ T block_reduce(T val, T * shared_vals) {
     return val;
 }
 
-static __device__ __forceinline__ half ds41_ggml_hip_hmax(const half a, const half b) {
+static __device__ __forceinline__ half md41_ggml_hip_hmax(const half a, const half b) {
 #ifdef FP16_AVAILABLE
 
     return __hmax(a, b);
@@ -490,7 +494,7 @@ static __device__ __forceinline__ half ds41_ggml_hip_hmax(const half a, const ha
 #endif // FP16_AVAILABLE
 }
 
-static __device__ __forceinline__ half2 ds41_ggml_hip_hmax2(const half2 a, const half2 b) {
+static __device__ __forceinline__ half2 md41_ggml_hip_hmax2(const half2 a, const half2 b) {
     return half2(__hmax(a.x, b.x), __hmax(a.y, b.y));
 }
 
@@ -498,7 +502,7 @@ template<int width = WARP_SIZE>
 static __device__ __forceinline__ half2 warp_reduce_max(half2 x) {
 #pragma unroll
    for (int offset = width/2; offset > 0; offset >>= 1) {
-       x = ds41_ggml_hip_hmax2(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+       x = md41_ggml_hip_hmax2(x, __shfl_xor_sync(0xffffffff, x, offset, width));
    }
    return x;
 }
@@ -509,7 +513,7 @@ static __device__ __forceinline__ uint32_t __hgt2_mask(const half2 a, const half
     return mask_low | mask_high;
 }
 
-static __device__ __forceinline__ int ds41_ggml_hip_dp4a(const int a, const int b, int c) {
+static __device__ __forceinline__ int md41_ggml_hip_dp4a(const int a, const int b, int c) {
 #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
     c = __builtin_amdgcn_sdot4(a, b, c, false);
 #elif defined(RDNA3) || defined(RDNA4)
@@ -537,11 +541,11 @@ static __device__ __forceinline__ int ds41_ggml_hip_dp4a(const int a, const int 
 
 }
 
-static __device__ __forceinline__ void ds41_ggml_hip_mad(float & acc, const float v, const float u) {
+static __device__ __forceinline__ void md41_ggml_hip_mad(float & acc, const float v, const float u) {
     acc += v*u;
 }
 
-static __device__ __forceinline__ void ds41_ggml_hip_mad(float & acc, const float2 v, const float2 u) {
+static __device__ __forceinline__ void md41_ggml_hip_mad(float & acc, const float2 v, const float2 u) {
     acc += v.x*u.x;
     acc += v.y*u.y;
 }
@@ -550,7 +554,7 @@ static __device__ __forceinline__ void ds41_ggml_hip_mad(float & acc, const floa
 #define V_DOT2_F32_F16_AVAILABLE
 #endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 
-static __device__ __forceinline__ void ds41_ggml_hip_mad(float & acc, const half2 v, const half2 u) {
+static __device__ __forceinline__ void md41_ggml_hip_mad(float & acc, const half2 v, const half2 u) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
     asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
 #else
@@ -566,7 +570,7 @@ static __device__ __forceinline__ void ds41_ggml_hip_mad(float & acc, const half
 #endif // V_DOT2_F32_F16_AVAILABLE
 }
 
-static __device__ __forceinline__ void ds41_ggml_hip_mad(half2 & acc, const half2 v, const half2 u) {
+static __device__ __forceinline__ void md41_ggml_hip_mad(half2 & acc, const half2 v, const half2 u) {
 #ifdef FAST_FP16_AVAILABLE
     acc += v*u;
 #else
@@ -585,13 +589,13 @@ static __device__ __forceinline__ void ds41_ggml_hip_mad(half2 & acc, const half
 //     The function is intended for copies between registers and SRAM/VRAM to make the compiler emit the right instructions.
 //     If dst and src point at different address spaces then they are guaranteed to not be aliased.
 template <int nbytes, int alignment = 0>
-static __device__ __forceinline__ void ds41_ggml_hip_memcpy_1(void * __restrict__ dst, const void * __restrict__ src) {
+static __device__ __forceinline__ void md41_ggml_hip_memcpy_1(void * __restrict__ dst, const void * __restrict__ src) {
     static_assert(
-        nbytes <= ds41_ggml_hip_get_max_cpy_bytes() || alignment == 0,
-        "You are misusing the alignment parameter for ds41_ggml_hip_memcpy_1. "
+        nbytes <= md41_ggml_hip_get_max_cpy_bytes() || alignment == 0,
+        "You are misusing the alignment parameter for md41_ggml_hip_memcpy_1. "
         "The intent is for the parameter is only as a workaround if either one of the pointers is not properly aligned. "
-        "If you use it to do more bytes per copy than ds41_ggml_hip_max_cpy_bytes() the reads and writes may not be coalesced. "
-        "Call ds41_ggml_hip_memcpy_1 in a loop instead.");
+        "If you use it to do more bytes per copy than md41_ggml_hip_max_cpy_bytes() the reads and writes may not be coalesced. "
+        "Call md41_ggml_hip_memcpy_1 in a loop instead.");
     if constexpr (alignment != 0) {
         static_assert(nbytes % alignment == 0, "bad alignment");
     }
@@ -615,7 +619,7 @@ static __device__ __forceinline__ void ds41_ggml_hip_memcpy_1(void * __restrict_
     }
 }
 
-static __device__ __forceinline__ float ds41_ggml_hip_e8m0_to_fp32(uint8_t x) {
+static __device__ __forceinline__ float md41_ggml_hip_e8m0_to_fp32(uint8_t x) {
     uint32_t bits;
     if (x == 0) {
         bits = 0x00400000;
@@ -628,7 +632,7 @@ static __device__ __forceinline__ float ds41_ggml_hip_e8m0_to_fp32(uint8_t x) {
     return result;
 }
 
-static __device__ __forceinline__ float ds41_ggml_hip_ue4m3_to_fp32(uint8_t x) {
+static __device__ __forceinline__ float md41_ggml_hip_ue4m3_to_fp32(uint8_t x) {
 #if defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
     // ROCm does not support fp8 in software on devices with fp8 hardware,
     // but CDNA3 supports only e4m3_fnuz (no inf).
@@ -651,11 +655,11 @@ static __device__ __forceinline__ float ds41_ggml_hip_ue4m3_to_fp32(uint8_t x) {
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
 }
 
-static __device__ __forceinline__ uint8_t ds41_ggml_hip_fp32_to_ue4m3(float x) {
+static __device__ __forceinline__ uint8_t md41_ggml_hip_fp32_to_ue4m3(float x) {
      NO_DEVICE_CODE; // Used only for NVFP4 Scales for Activations, only for Blackwell
 }
 
-__device__ __forceinline__ uint8_t ds41_ggml_hip_float_to_fp4_e2m1(float x, float e) {
+__device__ __forceinline__ uint8_t md41_ggml_hip_float_to_fp4_e2m1(float x, float e) {
     const uint8_t sign_bit = (x < 0.0f) << 3;
     float         ax       = fabsf(x) * e;
 
@@ -737,163 +741,163 @@ static __device__ __forceinline__ float get_alibi_slope(
 }
 
 template <ggml_type type>
-struct ds41_ggml_hip_type_traits;
+struct md41_ggml_hip_type_traits;
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_F16> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_F16> {
     static constexpr int qk = 1;
     static constexpr int qr = 1;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q1_0> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q1_0> {
     static constexpr int qk = QK1_0;
     static constexpr int qr = QR1_0;
     static constexpr int qi = QI1_0;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q4_0> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
     static constexpr int qr = QR4_0;
     static constexpr int qi = QI4_0;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q4_1> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q4_1> {
     static constexpr int qk = QK4_1;
     static constexpr int qr = QR4_1;
     static constexpr int qi = QI4_1;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q5_0> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q5_0> {
     static constexpr int qk = QK5_0;
     static constexpr int qr = QR5_0;
     static constexpr int qi = QI5_0;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q5_1> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q5_1> {
     static constexpr int qk = QK5_1;
     static constexpr int qr = QR5_1;
     static constexpr int qi = QI5_1;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q8_0> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q8_0> {
     static constexpr int qk = QK8_0;
     static constexpr int qr = QR8_0;
     static constexpr int qi = QI8_0;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_MXFP4> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_MXFP4> {
     static constexpr int qk = QK_MXFP4;
     static constexpr int qr = QR_MXFP4;
     static constexpr int qi = QI_MXFP4;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_NVFP4> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_NVFP4> {
     static constexpr int qk = QK_NVFP4;
     static constexpr int qr = QR_NVFP4;
     static constexpr int qi = QI_NVFP4;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q2_K> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q2_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_K;
     static constexpr int qi = QI2_K;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q3_K> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q3_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR3_K;
     static constexpr int qi = QI3_K;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q4_K> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q4_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_K;
     static constexpr int qi = QI4_K;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q5_K> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q5_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR5_K;
     static constexpr int qi = QI5_K;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_Q6_K> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_Q6_K> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR6_K;
     static constexpr int qi = QI6_K;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ2_XXS> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ2_XXS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_XXS;
     static constexpr int qi = QI2_XXS;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ2_XS> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ2_XS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_XS;
     static constexpr int qi = QI2_XS;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ2_S> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ2_S> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_S;
     static constexpr int qi = QI2_S;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ3_XXS> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ3_XXS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR3_XXS;
     static constexpr int qi = QI3_XXS;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ1_S> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ1_S> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR1_S;
     static constexpr int qi = QI1_S;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ1_M> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ1_M> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR1_M;
     static constexpr int qi = QI1_M;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ4_NL> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ4_NL> {
     static constexpr int qk = QK4_NL;
     static constexpr int qr = QR4_NL;
     static constexpr int qi = QI4_NL;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ4_XS> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ4_XS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR4_XS;
     static constexpr int qi = QI4_XS;
 };
 
 template<>
-struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ3_S> {
+struct md41_ggml_hip_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR3_S;
     static constexpr int qi = QI3_S;
@@ -901,7 +905,7 @@ struct ds41_ggml_hip_type_traits<GGML_TYPE_IQ3_S> {
 
 //////////////////////
 
-struct ds41_ggml_hip_device_info {
+struct md41_ggml_hip_device_info {
     int device_count;
 
     struct hip_device_info {
@@ -922,34 +926,34 @@ struct ds41_ggml_hip_device_info {
     std::array<float, DS41_GGML_HIP_MAX_DEVICES> default_tensor_split = {};
 };
 
-const ds41_ggml_hip_device_info & ds41_ggml_hip_info();
+const md41_ggml_hip_device_info & md41_ggml_hip_info();
 
-void ds41_ggml_hip_set_device(int device);
-int ds41_ggml_hip_get_device();
+void md41_ggml_hip_set_device(int device);
+int md41_ggml_hip_get_device();
 
-struct ds41_ggml_hip_pool {
-    virtual ~ds41_ggml_hip_pool() = default;
+struct md41_ggml_hip_pool {
+    virtual ~md41_ggml_hip_pool() = default;
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
 };
 
 template<typename T>
-struct ds41_ggml_hip_pool_alloc {
-    ds41_ggml_hip_pool * pool = nullptr;
+struct md41_ggml_hip_pool_alloc {
+    md41_ggml_hip_pool * pool = nullptr;
     T * ptr = nullptr;
     size_t actual_size = 0;
 
-    ds41_ggml_hip_pool_alloc() = default;
+    md41_ggml_hip_pool_alloc() = default;
 
-    explicit ds41_ggml_hip_pool_alloc(ds41_ggml_hip_pool & pool) : pool(&pool) {
+    explicit md41_ggml_hip_pool_alloc(md41_ggml_hip_pool & pool) : pool(&pool) {
     }
 
-    ds41_ggml_hip_pool_alloc(ds41_ggml_hip_pool & pool, size_t size) : pool(&pool) {
+    md41_ggml_hip_pool_alloc(md41_ggml_hip_pool & pool, size_t size) : pool(&pool) {
         alloc(size);
     }
 
-    ~ds41_ggml_hip_pool_alloc() {
+    ~md41_ggml_hip_pool_alloc() {
         if (ptr != nullptr) {
             pool->free(ptr, actual_size);
         }
@@ -963,7 +967,7 @@ struct ds41_ggml_hip_pool_alloc {
         return ptr;
     }
 
-    T * alloc(ds41_ggml_hip_pool & pool, size_t size) {
+    T * alloc(md41_ggml_hip_pool & pool, size_t size) {
         this->pool = &pool;
         return alloc(size);
     }
@@ -972,10 +976,10 @@ struct ds41_ggml_hip_pool_alloc {
         return ptr;
     }
 
-    ds41_ggml_hip_pool_alloc(const ds41_ggml_hip_pool_alloc &) = delete;
-    ds41_ggml_hip_pool_alloc(ds41_ggml_hip_pool_alloc &&) = delete;
-    ds41_ggml_hip_pool_alloc& operator=(const ds41_ggml_hip_pool_alloc &) = delete;
-    ds41_ggml_hip_pool_alloc& operator=(ds41_ggml_hip_pool_alloc &&) = delete;
+    md41_ggml_hip_pool_alloc(const md41_ggml_hip_pool_alloc &) = delete;
+    md41_ggml_hip_pool_alloc(md41_ggml_hip_pool_alloc &&) = delete;
+    md41_ggml_hip_pool_alloc& operator=(const md41_ggml_hip_pool_alloc &) = delete;
+    md41_ggml_hip_pool_alloc& operator=(md41_ggml_hip_pool_alloc &&) = delete;
 };
 
 
@@ -988,10 +992,10 @@ struct ggml_tensor_extra_gpu {
 
 
 
-struct ds41_ggml_hip_graph {
+struct md41_ggml_hip_graph {
 };
 
-struct ds41_ggml_hip_concurrent_event {
+struct md41_ggml_hip_concurrent_event {
     std::vector<hipEvent_t> join_events;
     hipEvent_t              fork_event = nullptr;
 
@@ -1004,12 +1008,12 @@ struct ds41_ggml_hip_concurrent_event {
 
     const ggml_tensor * join_node;
 
-    ds41_ggml_hip_concurrent_event() = default;
+    md41_ggml_hip_concurrent_event() = default;
 
-    ds41_ggml_hip_concurrent_event(const ds41_ggml_hip_concurrent_event &) = delete;
-    ds41_ggml_hip_concurrent_event & operator=(const ds41_ggml_hip_concurrent_event &) = delete;
+    md41_ggml_hip_concurrent_event(const md41_ggml_hip_concurrent_event &) = delete;
+    md41_ggml_hip_concurrent_event & operator=(const md41_ggml_hip_concurrent_event &) = delete;
 
-    explicit ds41_ggml_hip_concurrent_event(int n_streams) : n_streams(n_streams) {
+    explicit md41_ggml_hip_concurrent_event(int n_streams) : n_streams(n_streams) {
         join_events.resize(n_streams);
 
         for (size_t i = 0; i < join_events.size(); ++i) {
@@ -1019,7 +1023,7 @@ struct ds41_ggml_hip_concurrent_event {
         DS41_HIP_CHECK(hipEventCreateWithFlags(&fork_event, hipEventDisableTiming));
     }
 
-    ds41_ggml_hip_concurrent_event(ds41_ggml_hip_concurrent_event && other) noexcept
+    md41_ggml_hip_concurrent_event(md41_ggml_hip_concurrent_event && other) noexcept
     : join_events(std::move(other.join_events))
     , fork_event(other.fork_event)
     , n_streams(other.n_streams)
@@ -1030,7 +1034,7 @@ struct ds41_ggml_hip_concurrent_event {
     }
 
     // 1. check if any branches write to overlapping memory ranges (except the join node)
-    // 2. check whether all srcs are either within the branch or outside the nodes covered by ds41_ggml_hip_concurrent_event
+    // 2. check whether all srcs are either within the branch or outside the nodes covered by md41_ggml_hip_concurrent_event
     // we assume all nodes have the same buffer
     bool is_valid() const {
         std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
@@ -1122,7 +1126,7 @@ struct ds41_ggml_hip_concurrent_event {
         return !writes_overlap && !dependent_srcs;
     }
 
-    ~ds41_ggml_hip_concurrent_event() {
+    ~md41_ggml_hip_concurrent_event() {
         if (fork_event != nullptr) {
             DS41_HIP_CHECK(hipEventDestroy(fork_event));
         }
@@ -1134,15 +1138,15 @@ struct ds41_ggml_hip_concurrent_event {
     }
 };
 
-struct ds41_ggml_hip_stream_context {
-    std::unordered_map<const ggml_tensor *, ds41_ggml_hip_concurrent_event> concurrent_events;
+struct md41_ggml_hip_stream_context {
+    std::unordered_map<const ggml_tensor *, md41_ggml_hip_concurrent_event> concurrent_events;
 
     void reset() {
         concurrent_events.clear();
     }
 };
 
-struct ds41_ggml_hip_context {
+struct md41_ggml_hip_context {
     int device;
     std::string name;
     hipEvent_t copy_event = nullptr;
@@ -1153,18 +1157,18 @@ struct ds41_ggml_hip_context {
     int curr_stream_no = 0;
 
 
-    explicit ds41_ggml_hip_context(int device) :
+    explicit md41_ggml_hip_context(int device) :
         device(device),
         name(DS41_GGML_HIP_NAME + std::to_string(device)) {
     }
 
-    ds41_ggml_hip_stream_context concurrent_stream_context;
+    md41_ggml_hip_stream_context concurrent_stream_context;
 
-    ~ds41_ggml_hip_context();
+    ~md41_ggml_hip_context();
 
     hipStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
-            ds41_ggml_hip_set_device(device);
+            md41_ggml_hip_set_device(device);
             DS41_HIP_CHECK(hipStreamCreateWithFlags(&streams[device][stream], hipStreamNonBlocking));
         }
         return streams[device][stream];
@@ -1172,11 +1176,11 @@ struct ds41_ggml_hip_context {
 
     hipStream_t stream() { return stream(device, curr_stream_no); }
 
-    ds41_ggml_hip_stream_context & stream_context() { return concurrent_stream_context; }
+    md41_ggml_hip_stream_context & stream_context() { return concurrent_stream_context; }
 
     hipblasHandle_t hipblas_handle(int device) {
         if (hipblas_handles[device] == nullptr) {
-            ds41_ggml_hip_set_device(device);
+            md41_ggml_hip_set_device(device);
             DS41_HIPBLAS_CHECK(hipblasCreate(&hipblas_handles[device]));
             DS41_HIPBLAS_CHECK(HIPBLAS_STATUS_SUCCESS);
         }
@@ -1188,29 +1192,29 @@ struct ds41_ggml_hip_context {
     }
 
     // pool
-    std::unique_ptr<ds41_ggml_hip_pool> pools[DS41_GGML_HIP_MAX_DEVICES][DS41_GGML_HIP_MAX_STREAMS];
+    std::unique_ptr<md41_ggml_hip_pool> pools[DS41_GGML_HIP_MAX_DEVICES][DS41_GGML_HIP_MAX_STREAMS];
 
-    static std::unique_ptr<ds41_ggml_hip_pool> new_pool_for_device(int device, int stream_no);
+    static std::unique_ptr<md41_ggml_hip_pool> new_pool_for_device(int device, int stream_no);
 
-    ds41_ggml_hip_pool & pool(int device) {
+    md41_ggml_hip_pool & pool(int device) {
         if (pools[device][curr_stream_no] == nullptr) {
             pools[device][curr_stream_no] = new_pool_for_device(device, curr_stream_no);
         }
         return *pools[device][curr_stream_no];
     }
 
-    ds41_ggml_hip_pool & pool() {
+    md41_ggml_hip_pool & pool() {
         return pool(device);
     }
 };
 
-struct ds41_ggml_hip_mm_fusion_args_host {
+struct md41_ggml_hip_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;
     const ggml_tensor * gate_bias = nullptr;
     ggml_glu_op glu_op;
 };
-struct ds41_ggml_hip_mm_fusion_args_device {
+struct md41_ggml_hip_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;

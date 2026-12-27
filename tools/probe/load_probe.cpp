@@ -12,6 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <gufo/ext/experimental/expert_stream.hpp>
+
+#include "store/store.hpp"
+#include "store/store_setup.hpp"
+
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -94,18 +100,18 @@ int Argmax(const float* row, std::size_t vocab) {
 }
 
 /* Prefills `prompt` into a new decoder in batches. */
-ds41_decoder* Prefill(ds41_engine* engine, const std::vector<int>& prompt,
+md41_decoder* Prefill(md41_engine* engine, const std::vector<int>& prompt,
                       uint32_t context, std::vector<float>* last) {
-  ds41_decoder* d = ds41_decoder_create(engine, context);
+  md41_decoder* d = md41_decoder_create(engine, context);
   if (!d)
     return nullptr;
-  const uint32_t cap = ds41_decoder_batch_capacity(d);
+  const uint32_t cap = md41_decoder_batch_capacity(d);
   for (uint32_t at = 0; at < prompt.size();) {
     const uint32_t n = std::min<uint32_t>(cap, (uint32_t)prompt.size() - at);
     const bool final = at + n == prompt.size();
-    if (ds41_decoder_eval(d, prompt.data() + at, n, last->data(), final ? 1 : 0,
+    if (md41_decoder_eval(d, prompt.data() + at, n, last->data(), final ? 1 : 0,
                           nullptr, nullptr) != 0) {
-      ds41_decoder_destroy(d);
+      md41_decoder_destroy(d);
       return nullptr;
     }
     at += n;
@@ -117,12 +123,12 @@ ds41_decoder* Prefill(ds41_engine* engine, const std::vector<int>& prompt,
  * cycles of 1 to 6 rows each, as one joint evaluation and each on its own
  * decoder; every row's logits must match bit for bit. The timings compare
  * the joint evaluation with the sessions' own evaluations. */
-int JointProbe(ds41_engine* engine, const std::vector<int>& prompt,
+int JointProbe(md41_engine* engine, const std::vector<int>& prompt,
                uint32_t context, int sessions, int cycles, uint32_t budget) {
-  const std::size_t vocab = (std::size_t)ds41_engine_vocab_size(engine);
+  const std::size_t vocab = (std::size_t)md41_engine_vocab_size(engine);
   context = std::max<uint32_t>(context, (uint32_t)prompt.size() + 4096);
   std::vector<float> last(vocab);
-  std::vector<ds41_decoder*> joint, solo;
+  std::vector<md41_decoder*> joint, solo;
   std::vector<int> next;
   for (int s = 0; s < sessions; ++s) {
     const std::size_t len = std::max<std::size_t>(
@@ -161,14 +167,14 @@ int JointProbe(ds41_engine* engine, const std::vector<int>& prompt,
     }
     total_rows += used;
     auto t0 = std::chrono::steady_clock::now();
-    if (ds41_decoder_eval_joint(joint.data(), tokens.data(), ns.data(),
+    if (md41_decoder_eval_joint(joint.data(), tokens.data(), ns.data(),
                                 (uint32_t)sessions, out.data())) {
       std::fprintf(stderr, "joint evaluation failed at cycle %d\n", c);
       return 1;
     }
     auto t1 = std::chrono::steady_clock::now();
     for (int s = 0; s < sessions; ++s)
-      if (ds41_decoder_eval_speculative(solo[s], tokens[s], ns[s],
+      if (md41_decoder_eval_speculative(solo[s], tokens[s], ns[s],
                                         srows[s].data()))
         return 1;
     auto t2 = std::chrono::steady_clock::now();
@@ -189,8 +195,8 @@ int JointProbe(ds41_engine* engine, const std::vector<int>& prompt,
               c, used, s, i);
       }
       const uint32_t keep = 1 + (uint32_t)(c + s) % ns[s];
-      if (ds41_decoder_commit(joint[s], keep) ||
-          ds41_decoder_commit(solo[s], keep))
+      if (md41_decoder_commit(joint[s], keep) ||
+          md41_decoder_commit(solo[s], keep))
         return 1;
       next[s] = Argmax(jrows[s].data() + (keep - 1) * vocab, vocab);
     }
@@ -203,8 +209,8 @@ int JointProbe(ds41_engine* engine, const std::vector<int>& prompt,
       cycles > 1 ? joint_ms / (cycles - 1) : 0.0,
       cycles > 1 ? solo_ms / (cycles - 1) : 0.0);
   for (int s = 0; s < sessions; ++s) {
-    ds41_decoder_destroy(joint[s]);
-    ds41_decoder_destroy(solo[s]);
+    md41_decoder_destroy(joint[s]);
+    md41_decoder_destroy(solo[s]);
   }
   return identical == rows ? 0 : 1;
 }
@@ -216,13 +222,13 @@ int JointProbe(ds41_engine* engine, const std::vector<int>& prompt,
  * bit-identical logits for every kept row, and every kept logit row must also
  * match serial decode exactly.
  * --spec-bench N: times speculative batches of N rows (0: 1 to 8), commit 1. */
-int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
+int SpeculativeProbe(md41_engine* engine, const std::vector<int>& prompt,
                      uint32_t context, int cycles, int bench, int width) {
-  const std::size_t vocab = (std::size_t)ds41_engine_vocab_size(engine);
+  const std::size_t vocab = (std::size_t)md41_engine_vocab_size(engine);
   context = std::max<uint32_t>(context, (uint32_t)prompt.size() + 4096);
   std::vector<float> last(vocab);
   if (bench >= 0) {
-    ds41_decoder* d = Prefill(engine, prompt, context, &last);
+    md41_decoder* d = Prefill(engine, prompt, context, &last);
     if (!d)
       return 1;
     std::vector<float> rows(vocab * DS41_DECODER_MAX_SPECULATIVE);
@@ -237,8 +243,8 @@ int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
         for (uint32_t i = 1; i < n; ++i)
           batch[i] = prompt[(97 * (std::size_t)rep + i) % prompt.size()];
         const auto t0 = std::chrono::steady_clock::now();
-        if (ds41_decoder_eval_speculative(d, batch.data(), n, rows.data()) ||
-            ds41_decoder_commit(d, 1))
+        if (md41_decoder_eval_speculative(d, batch.data(), n, rows.data()) ||
+            md41_decoder_commit(d, 1))
           return 1;
         ms.push_back(std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - t0)
@@ -251,31 +257,31 @@ int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
       }
       std::sort(ms.begin() + 1, ms.end());  // the first repetition warms up
       std::printf("spec-bench n=%u at %u: median %.1f ms min %.1f ms\n", n,
-                  ds41_decoder_pos(d), ms[1 + ms.size() / 2 - 1], ms[1]);
+                  md41_decoder_pos(d), ms[1 + ms.size() / 2 - 1], ms[1]);
     }
-    ds41_decoder_destroy(d);
+    md41_decoder_destroy(d);
     return 0;
   }
   /* Greedy continuation for pass A's drafts, from single-token steps. */
   std::vector<int> greedy;
   std::vector<std::vector<float>> greedy_logits;
   {
-    ds41_decoder* d = Prefill(engine, prompt, context, &last);
+    md41_decoder* d = Prefill(engine, prompt, context, &last);
     if (!d)
       return 1;
     greedy.push_back(Argmax(last.data(), vocab));
     for (int i = 0; i < cycles * width + width; ++i) {
-      if (ds41_decoder_step(d, greedy.back(), last.data(), nullptr, nullptr))
+      if (md41_decoder_step(d, greedy.back(), last.data(), nullptr, nullptr))
         return 1;
       greedy_logits.push_back(last);
       greedy.push_back(Argmax(last.data(), vocab));
     }
-    ds41_decoder_destroy(d);
+    md41_decoder_destroy(d);
   }
   std::vector<std::vector<float>> kept[2];
   std::vector<int> kept_tokens[2];
   for (int pass = 0; pass < 2; ++pass) {
-    ds41_decoder* d = Prefill(engine, prompt, context, &last);
+    md41_decoder* d = Prefill(engine, prompt, context, &last);
     if (!d)
       return 1;
     std::vector<float> rows(vocab * width);
@@ -286,8 +292,8 @@ int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
       for (uint32_t r = 0; r < (uint32_t)width; ++r)
         batch[r] =
             pass == 1 && r >= keep ? (int)(1000 + 37 * r + c) : greedy[at + r];
-      if (ds41_decoder_eval_speculative(d, batch, width, rows.data()) ||
-          ds41_decoder_commit(d, keep))
+      if (md41_decoder_eval_speculative(d, batch, width, rows.data()) ||
+          md41_decoder_commit(d, keep))
         return 1;
       for (uint32_t r = 0; r < keep; ++r) {
         kept[pass].emplace_back(
@@ -297,7 +303,7 @@ int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
       }
       at += keep;
     }
-    ds41_decoder_destroy(d);
+    md41_decoder_destroy(d);
   }
   std::size_t identical = 0, agree = 0, as_single = 0;
   double worst = 0.0, worst_single = 0.0;
@@ -336,60 +342,60 @@ int SpeculativeProbe(ds41_engine* engine, const std::vector<int>& prompt,
  * token by token, then in speculative cycles (prompt lookup, plus DSpark
  * drafts with --dspark); the outputs must match.
  * --dspark-sweep repeats the DSpark run with at most 1 to 5 drafts. */
-int DsparkProbe(ds41_engine* engine, const std::vector<int>& prompt,
+int DsparkProbe(md41_engine* engine, const std::vector<int>& prompt,
                 uint32_t context, int n_tokens, bool sweep) {
   const int ctx =
       (int)std::max<std::size_t>(context, prompt.size() + n_tokens + 16);
-  ds41_session* session = nullptr;
-  if (ds41_session_create(&session, engine, ctx,
-                          ds41_engine_has_dspark(engine)) != 0) {
+  md41_session* session = nullptr;
+  if (md41_session_create(&session, engine, ctx,
+                          md41_engine_has_dspark(engine)) != 0) {
     std::fprintf(stderr, "DSpark session creation failed\n");
     return 1;
   }
   char error[256] = {};
-  ds41_tokens tokens{const_cast<int*>(prompt.data()), (int)prompt.size(),
+  md41_tokens tokens{const_cast<int*>(prompt.data()), (int)prompt.size(),
                      (int)prompt.size()};
   const auto now = [] { return std::chrono::steady_clock::now(); };
   const auto ms = [](auto a, auto b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
-  if (ds41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0) {
+  if (md41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0) {
     std::fprintf(stderr, "sync failed: %s\n", error);
     return 1;
   }
   std::vector<int> plain;
   auto t0 = now();
   while ((int)plain.size() < n_tokens) {
-    const int token = ds41_session_argmax(session);
+    const int token = md41_session_argmax(session);
     plain.push_back(token);
-    if (ds41_session_eval(session, token, error, sizeof(error)) != 0) {
+    if (md41_session_eval(session, token, error, sizeof(error)) != 0) {
       std::fprintf(stderr, "eval failed: %s\n", error);
       return 1;
     }
   }
   const double plain_ms = ms(t0, now());
-  ds41_session_invalidate(session);
-  if (ds41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0) {
+  md41_session_invalidate(session);
+  if (md41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0) {
     std::fprintf(stderr, "sync failed: %s\n", error);
     return 1;
   }
   const int widths = sweep ? 5 : 1;
   for (int width = 1; width <= widths; width++) {
     if (width > 1) {
-      ds41_session_invalidate(session);
-      if (ds41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0)
+      md41_session_invalidate(session);
+      if (md41_session_sync(session, &tokens, 0, error, sizeof(error)) != 0)
         return 1;
     }
     std::vector<int> spec;
     int block[32];
     int produced = 0;
     uint64_t base_drafted = 0, base_accepted = 0, base_steps = 0, base_full = 0;
-    ds41_session_dspark_stats(session, nullptr, nullptr, &base_drafted,
+    md41_session_dspark_stats(session, nullptr, nullptr, &base_drafted,
                               &base_accepted, nullptr, nullptr, &base_full,
                               &base_steps, nullptr, nullptr);
     t0 = now();
     while ((int)spec.size() < n_tokens) {
-      ds41_session_dspark_batch_item item{
+      md41_session_dspark_batch_item item{
           session,
           block,
           std::min(32, n_tokens - (int)spec.size()),
@@ -397,7 +403,7 @@ int DsparkProbe(ds41_engine* engine, const std::vector<int>& prompt,
           &produced,
           nullptr,
           false};
-      if (ds41_sessions_dspark_step_batch(&item, 1, error, sizeof(error)) !=
+      if (md41_sessions_dspark_step_batch(&item, 1, error, sizeof(error)) !=
           0) {
         std::fprintf(stderr, "DSpark step failed: %s\n", error);
         return 1;
@@ -406,7 +412,7 @@ int DsparkProbe(ds41_engine* engine, const std::vector<int>& prompt,
     }
     const double spec_ms = ms(t0, now());
     uint64_t drafted = 0, accepted = 0, steps = 0, full = 0;
-    ds41_session_dspark_stats(session, nullptr, nullptr, &drafted, &accepted,
+    md41_session_dspark_stats(session, nullptr, nullptr, &drafted, &accepted,
                               nullptr, nullptr, &full, &steps, nullptr,
                               nullptr);
     drafted -= base_drafted;
@@ -430,7 +436,7 @@ int DsparkProbe(ds41_engine* engine, const std::vector<int>& prompt,
         drafted ? 100.0 * accepted / drafted : 0.0,
         steps ? (double)spec.size() / steps : 0.0, (unsigned long long)full);
     uint64_t lookup_cycles = 0, lookup_copied = 0, lookup_accepted = 0;
-    ds41_session_lookup_stats(session, &lookup_cycles, &lookup_copied,
+    md41_session_lookup_stats(session, &lookup_cycles, &lookup_copied,
                               &lookup_accepted);
     std::printf("lookup: %llu cycles, copied %llu accepted %llu\n",
                 (unsigned long long)lookup_cycles,
@@ -450,47 +456,48 @@ int DsparkProbe(ds41_engine* engine, const std::vector<int>& prompt,
     if (same < n_tokens)
       return 1;
   }
-  ds41_session_free(session);
+  md41_session_free(session);
   return 0;
 }
 
 /* --dspark-dump DIR: prefills the prompt, drafts after its argmax and writes
- * the drafter inputs and outputs for tools/ds41/dspark_reference.py:
- * features.f32 ([rows][3 * dim] target features of the last rows),
- * logits.f32 ([block][vocab] head logits before the Markov bias) and
- * draft.txt (first feature position, rows, anchor, drafts). */
-int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
+ * the drafter inputs and outputs for
+ * tools/models/deepseek41multidrive/dspark_reference.py: features.f32 ([rows][3 *
+ * dim] target features of the last rows), logits.f32 ([block][vocab] head
+ * logits before the Markov bias) and draft.txt (first feature position, rows,
+ * anchor, drafts). */
+int DsparkDump(md41_engine* engine, const std::vector<int>& prompt,
                const char* dir) {
-  ds41_decoder* d = ds41_decoder_create(engine, (uint32_t)prompt.size() + 16);
-  ds41_dspark_state* s = d ? ds41_dspark_state_create(engine, d) : nullptr;
-  std::vector<float> logits((std::size_t)ds41_engine_vocab_size(engine));
+  md41_decoder* d = md41_decoder_create(engine, (uint32_t)prompt.size() + 16);
+  md41_dspark_state* s = d ? md41_dspark_state_create(engine, d) : nullptr;
+  std::vector<float> logits((std::size_t)md41_engine_vocab_size(engine));
   if (!s)
     return 1;
-  const uint32_t cap = ds41_decoder_batch_capacity(d);
+  const uint32_t cap = md41_decoder_batch_capacity(d);
   uint32_t pos0 = 0, rows = 0;
   const float* features = nullptr;
   for (uint32_t at = 0; at < prompt.size();) {
     const uint32_t n = std::min<uint32_t>(cap, (uint32_t)prompt.size() - at);
-    if (ds41_decoder_eval(d, prompt.data() + at, n, logits.data(), 1, nullptr,
+    if (md41_decoder_eval(d, prompt.data() + at, n, logits.data(), 1, nullptr,
                           nullptr) != 0)
       return 1;
-    features = ds41_decoder_features(d, &pos0, &rows);
+    features = md41_decoder_features(d, &pos0, &rows);
     /* The ring holds only the dumped rows, so the oracle sees the same keys. */
-    ds41_dspark_state_reset(s, pos0);
-    if (!ds41_dspark_inject(s, pos0, rows))
+    md41_dspark_state_reset(s, pos0);
+    if (!md41_dspark_inject(s, pos0, rows))
       return 1;
     at += n;
   }
   const int anchor = Argmax(logits.data(), logits.size());
   int32_t drafts[DS41_DSPARK_BLOCK];
-  if (!ds41_dspark_draft(s, anchor, drafts, DS41_DSPARK_BLOCK))
+  if (!md41_dspark_draft(s, anchor, drafts, DS41_DSPARK_BLOCK))
     return 1;
   std::vector<float> host((std::size_t)rows * DS41_DSPARK_TARGET_LAYERS * 5120);
   std::vector<float> draft_logits((std::size_t)DS41_DSPARK_BLOCK *
                                   logits.size());
   if (hipMemcpy(host.data(), features, host.size() * sizeof(float),
                 hipMemcpyDeviceToHost) != hipSuccess ||
-      !ds41_dspark_copy_logits(engine, draft_logits.data()))
+      !md41_dspark_copy_logits(engine, draft_logits.data()))
     return 1;
   const std::string base(dir);
   std::ofstream(base + "/features.f32", std::ios::binary)
@@ -512,10 +519,10 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
   for (uint32_t width = 1; width < DS41_DSPARK_BLOCK; width++) {
     int32_t prefix[DS41_DSPARK_BLOCK];
     std::fill_n(prefix, DS41_DSPARK_BLOCK, -1);
-    if (!ds41_dspark_draft(s, anchor, prefix, width))
+    if (!md41_dspark_draft(s, anchor, prefix, width))
       return 1;
     std::vector<float> prefix_logits(draft_logits.size());
-    if (!ds41_dspark_copy_logits(engine, prefix_logits.data()) ||
+    if (!md41_dspark_copy_logits(engine, prefix_logits.data()) ||
         std::memcmp(prefix_logits.data(), draft_logits.data(),
                     (std::size_t)width * logits.size() * sizeof(float)) != 0) {
       std::fprintf(stderr, "draft head logits differ at width %u\n", width);
@@ -529,8 +536,8 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
       }
     }
   }
-  if (ds41_dspark_draft(s, anchor, drafts, 0) ||
-      ds41_dspark_draft(s, anchor, drafts, DS41_DSPARK_BLOCK + 1))
+  if (md41_dspark_draft(s, anchor, drafts, 0) ||
+      md41_dspark_draft(s, anchor, drafts, DS41_DSPARK_BLOCK + 1))
     return 1;
   std::printf(
       "draft prefixes/logits 1..5 identical; output tails untouched; invalid "
@@ -541,13 +548,13 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
    * match its own draft's. */
   constexpr uint32_t kOthers = 1;
   std::fprintf(stderr, "batched draft check\n");
-  std::vector<ds41_decoder*> od;
-  std::vector<ds41_dspark_state*> os;
+  std::vector<md41_decoder*> od;
+  std::vector<md41_dspark_state*> os;
   std::vector<int> anchors;
   for (uint32_t o = 0; o < kOthers; o++) {
     const uint32_t len = (uint32_t)prompt.size() - 3 * (o + 1);
-    ds41_decoder* dd = ds41_decoder_create(engine, len + 16);
-    ds41_dspark_state* ss = dd ? ds41_dspark_state_create(engine, dd) : nullptr;
+    md41_decoder* dd = md41_decoder_create(engine, len + 16);
+    md41_dspark_state* ss = dd ? md41_dspark_state_create(engine, dd) : nullptr;
     if (!ss) {
       std::fprintf(stderr, "batched draft: session %u not created\n", o);
       return 1;
@@ -555,17 +562,17 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
     for (uint32_t at = 0; at < len;) {
       const uint32_t n = std::min<uint32_t>(cap, len - at);
       uint32_t fp = 0, fr = 0;
-      const int rc = ds41_decoder_eval(dd, prompt.data() + at, n, logits.data(),
+      const int rc = md41_decoder_eval(dd, prompt.data() + at, n, logits.data(),
                                        1, nullptr, nullptr);
-      if (rc != 0 || !ds41_decoder_features(dd, &fp, &fr)) {
+      if (rc != 0 || !md41_decoder_features(dd, &fp, &fr)) {
         std::fprintf(stderr,
                      "batched draft: session %u prefill failed (rc %d, at %u "
                      "of %u)\n",
                      o, rc, at, len);
         return 1;
       }
-      ds41_dspark_state_reset(ss, fp);
-      if (!ds41_dspark_inject(ss, fp, fr)) {
+      md41_dspark_state_reset(ss, fp);
+      if (!md41_dspark_inject(ss, fp, fr)) {
         std::fprintf(stderr, "batched draft: session %u inject failed\n", o);
         return 1;
       }
@@ -576,7 +583,7 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
     anchors.push_back(Argmax(logits.data(), logits.size()));
   }
   for (const bool last : {false, true}) {
-    ds41_dspark_draft_request req[kOthers + 1];
+    md41_dspark_draft_request req[kOthers + 1];
     int32_t out[kOthers + 1][DS41_DSPARK_BLOCK];
     const uint32_t mine = last ? kOthers : 0;
     for (uint32_t i = 0, o = 0; i <= kOthers; i++) {
@@ -590,12 +597,12 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
         req[i].anchor = anchors[o++];
       }
     }
-    if (!ds41_dspark_draft_batch(req, kOthers + 1) || !req[mine].drafted) {
+    if (!md41_dspark_draft_batch(req, kOthers + 1) || !req[mine].drafted) {
       std::fprintf(stderr, "batched draft failed\n");
       return 1;
     }
     std::vector<float> batch_logits(draft_logits.size());
-    if (!ds41_dspark_copy_logits(engine, batch_logits.data(),
+    if (!md41_dspark_copy_logits(engine, batch_logits.data(),
                                  mine * DS41_DSPARK_BLOCK, DS41_DSPARK_BLOCK)) {
       std::fprintf(stderr, "batched draft logits not copied\n");
       return 1;
@@ -622,45 +629,45 @@ int DsparkDump(ds41_engine* engine, const std::vector<int>& prompt,
     }
   }
   std::printf("batched drafts (first and last of %u) identical\n", kOthers + 1);
-  for (ds41_dspark_state* ss : os)
-    ds41_dspark_state_destroy(ss);
-  for (ds41_decoder* dd : od)
-    ds41_decoder_destroy(dd);
-  ds41_dspark_state_destroy(s);
-  ds41_decoder_destroy(d);
+  for (md41_dspark_state* ss : os)
+    md41_dspark_state_destroy(ss);
+  for (md41_decoder* dd : od)
+    md41_decoder_destroy(dd);
+  md41_dspark_state_destroy(s);
+  md41_decoder_destroy(d);
   return 0;
 }
 
 /* Decoder SWA bounded replay against the exact prefill: the ids but the
  * last `rows` are the prompt, prefilled once in full and once with
- * ds41_decoder_eval_prompt; the last `rows` are then evaluated as one
+ * md41_decoder_eval_prompt; the last `rows` are then evaluated as one
  * batch (teacher forcing) after each. Reports the prefill times, the
  * reference tokens' NLL under both, top-1 agreement and KL(full || replay)
  * per continuation position. */
-int ReplayProbe(ds41_engine* engine, const std::vector<int>& ids,
+int ReplayProbe(md41_engine* engine, const std::vector<int>& ids,
                 uint32_t context, uint32_t rows) {
   if (rows < 2 || ids.size() <= rows + 1)
     return 2;
   const uint32_t prompt = (uint32_t)(ids.size() - rows);
-  ds41_decoder* d = ds41_decoder_create(
+  md41_decoder* d = md41_decoder_create(
       engine, std::max<uint32_t>(context, (uint32_t)ids.size() + 1));
   if (!d)
     return 1;
-  const std::size_t vocab = (std::size_t)ds41_engine_vocab_size(engine);
-  const uint32_t cap = ds41_decoder_batch_capacity(d);
+  const std::size_t vocab = (std::size_t)md41_engine_vocab_size(engine);
+  const uint32_t cap = md41_decoder_batch_capacity(d);
   std::vector<float> logits[2];
   double prefill_ms[2] = {};
   for (int replay = 0; replay < 2; ++replay) {
-    if (ds41_decoder_reset(d) != 0)
+    if (md41_decoder_reset(d) != 0)
       return 1;
     std::vector<float> last(vocab);
     const auto t0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < prompt;) {
       const uint32_t n = std::min(cap, prompt - i);
       const int rc = replay
-                         ? ds41_decoder_eval_prompt(d, ids.data() + i, n,
+                         ? md41_decoder_eval_prompt(d, ids.data() + i, n,
                                                     prompt, last.data(), 0)
-                         : ds41_decoder_eval(d, ids.data() + i, n, last.data(),
+                         : md41_decoder_eval(d, ids.data() + i, n, last.data(),
                                              0, nullptr, nullptr);
       if (rc != 0) {
         std::fprintf(stderr, "prefill failed at %u\n", i);
@@ -674,21 +681,21 @@ int ReplayProbe(ds41_engine* engine, const std::vector<int>& ids,
     /* Row r predicts ids[prompt + r]: the batch is the prompt's last token
      * and the continuation but its last token. */
     logits[replay].resize((std::size_t)rows * vocab);
-    if (ds41_decoder_reset(d) != 0)
+    if (md41_decoder_reset(d) != 0)
       return 1;
     /* Re-run the prompt without its last token, then the scored batch. */
     for (uint32_t i = 0; i + 1 < prompt;) {
       const uint32_t n = std::min(cap, prompt - 1 - i);
       const int rc = replay
-                         ? ds41_decoder_eval_prompt(d, ids.data() + i, n,
+                         ? md41_decoder_eval_prompt(d, ids.data() + i, n,
                                                     prompt - 1, last.data(), 0)
-                         : ds41_decoder_eval(d, ids.data() + i, n, last.data(),
+                         : md41_decoder_eval(d, ids.data() + i, n, last.data(),
                                              0, nullptr, nullptr);
       if (rc != 0)
         return 1;
       i += n;
     }
-    if (ds41_decoder_eval(d, ids.data() + prompt - 1, rows,
+    if (md41_decoder_eval(d, ids.data() + prompt - 1, rows,
                           logits[replay].data(), rows, nullptr, nullptr) != 0)
       return 1;
   }
@@ -728,7 +735,7 @@ int ReplayProbe(ds41_engine* engine, const std::vector<int>& ids,
       "top-1 reference %u / %u; agreement %u; kl mean %.5f max %.4f\n",
       rows, nll[0] / rows, nll[1] / rows, ref_hits[0], ref_hits[1], agree,
       kl_sum / rows, kl_max);
-  ds41_decoder_destroy(d);
+  md41_decoder_destroy(d);
   return 0;
 }
 
@@ -742,6 +749,7 @@ int main(int argc, char** argv) {
   uint32_t prefill_batch = 0;
   bool score = false;
   bool batch = false;
+  bool wide = false;
   bool upload = false;
   bool rendered = false;
   int spec_check = 0;
@@ -756,7 +764,7 @@ int main(int argc, char** argv) {
   bool dspark_sweep = false;
   uint32_t replay_check = 0;
   bool exact_prefill = false;
-  bool stream_experts = false;
+  std::optional<bool> stream_experts;
   uint64_t expert_cache_bytes = 0;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--tokenize") == 0 && i + 1 < argc) {
@@ -774,6 +782,8 @@ int main(int argc, char** argv) {
       score = true;
     } else if (std::strcmp(argv[i], "--batch") == 0) {
       batch = true;
+    } else if (std::strcmp(argv[i], "--wide") == 0) {
+      batch = wide = true;
     } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
       out_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--spec-check") == 0 && i + 1 < argc) {
@@ -830,7 +840,7 @@ int main(int argc, char** argv) {
         stderr,
         "usage: %s MODEL-00001-of-N.gguf [--upload] "
         "[--tokenize TEXTS [--rendered]] [--decode IDS [--generate N] "
-        "[--score] [--batch] [--context N] [--prefill-batch N] "
+        "[--score] [--batch] [--wide] [--context N] [--prefill-batch N] "
         "[--out DIR]] [--replay-check ROWS] [--exact-prefill] "
         "[--stream-experts [--expert-cache-bytes N]] "
         "[--spec-check CYCLES [--spec-width W] | --spec-bench N | "
@@ -843,8 +853,8 @@ int main(int argc, char** argv) {
   }
   Report("start");
   const auto begin = std::chrono::steady_clock::now();
-  ds41_engine* engine = nullptr;
-  ds41_engine_options options{};
+  md41_engine* engine = nullptr;
+  md41_engine_options options{};
   options.model_path = model;
   options.validate_only = !upload;
   options.prefill_batch = prefill_batch;
@@ -852,15 +862,15 @@ int main(int argc, char** argv) {
   options.stream_experts = stream_experts;
   options.expert_cache_bytes = expert_cache_bytes;
   options.dspark_model_path = dspark;
-  if (ds41_engine_open(&engine, &options) != 0 ||
-      !ds41_engine_fit_expert_cache(engine))
+  if (md41_engine_open(&engine, &options) != 0 ||
+      !md41_engine_fit_expert_cache(engine))
     return 1;
   const double seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
           .count();
   std::printf("opened %s in %.1f s (vocab %d)\n",
-              ds41_engine_model_name(engine), seconds,
-              ds41_engine_vocab_size(engine));
+              md41_engine_model_name(engine), seconds,
+              md41_engine_vocab_size(engine));
   Report("loaded");
   if (tokenize) {
     /* One text per line; "\n" in a line stands for a newline. Prints the ids.
@@ -877,16 +887,16 @@ int main(int argc, char** argv) {
           text += line[i];
         }
       }
-      ds41_tokens tokens{};
+      md41_tokens tokens{};
       if (rendered)
-        ds41_tokenize_rendered_chat(engine, text.data(), text.size(), &tokens);
+        md41_tokenize_rendered_chat(engine, text.data(), text.size(), &tokens);
       else
-        ds41_tokenize_text(engine, text.data(), text.size(), &tokens);
+        md41_tokenize_text(engine, text.data(), text.size(), &tokens);
       std::printf("ids");
       for (int i = 0; i < tokens.len; ++i)
         std::printf(" %d", tokens.v[i]);
       std::printf("\n");
-      ds41_tokens_free(&tokens);
+      md41_tokens_free(&tokens);
     }
   }
   if (decode && replay_check) {
@@ -933,8 +943,8 @@ int main(int argc, char** argv) {
         ++p;
     }
     const uint32_t total = (uint32_t)tokens.size() + (uint32_t)generate;
-    ds41_decoder* decoder =
-        ds41_decoder_create(engine, std::max(context, total + 1));
+    md41_decoder* decoder =
+        md41_decoder_create(engine, std::max(context, total + 1));
     if (!decoder)
       return 1;
     Report("decoder");
@@ -951,7 +961,7 @@ int main(int argc, char** argv) {
     FILE* score_file = out_dir && score
                            ? std::fopen((dump.dir + "/score.txt").c_str(), "w")
                            : nullptr;
-    const size_t vocab = (size_t)ds41_engine_vocab_size(engine);
+    const size_t vocab = (size_t)md41_engine_vocab_size(engine);
     std::vector<float> logits(vocab);
     std::vector<int> generated;
     /* Records the logits of position `step` (input `token`). */
@@ -981,15 +991,26 @@ int main(int argc, char** argv) {
     uint32_t step = 0;
     if (batch) {
       /* The prompt in decoder-sized batches with logits for every position. */
-      const uint32_t cap = ds41_decoder_batch_capacity(decoder);
-      std::vector<float> rows((size_t)cap * vocab);
+      /* --wide: the streamed engine's wide rows, as a long served prompt. */
+      if (wide) {
+        if (auto* store = md41_engine_expert_store(engine))
+          (void)store->Release(md41_decoder_wide_bytes(decoder, tokens.size()) +
+                               (2ull << 30));
+      }
+      if (wide && md41_decoder_map_wide(decoder, tokens.size()) != 0) {
+        std::fprintf(stderr, "wide rows not mapped\n");
+        return 1;
+      }
+      const uint32_t cap = md41_decoder_batch_capacity(decoder);
+      std::vector<float> rows(
+          (size_t)std::min<uint32_t>(cap, (uint32_t)tokens.size()) * vocab);
       while (step < tokens.size()) {
         const uint32_t n =
             std::min<uint32_t>(cap, (uint32_t)tokens.size() - step);
         const auto t0 = std::chrono::steady_clock::now();
         /* Every row's logits only when they are recorded. */
         const uint32_t logit_rows = logits_file || score_file ? n : 1;
-        if (ds41_decoder_eval(decoder, tokens.data() + step, n, rows.data(),
+        if (md41_decoder_eval(decoder, tokens.data() + step, n, rows.data(),
                               logit_rows, nullptr, nullptr) != 0) {
           std::fprintf(stderr, "batch failed at step %u\n", step);
           return 1;
@@ -1009,7 +1030,7 @@ int main(int argc, char** argv) {
       const int token = step < tokens.size() ? tokens[step] : generated.back();
       dump.pos = step;
       const auto t0 = std::chrono::steady_clock::now();
-      if (ds41_decoder_step(decoder, token, logits.data(),
+      if (md41_decoder_step(decoder, token, logits.data(),
                             out_dir && !score ? DumpLayer : nullptr,
                             &dump) != 0) {
         std::fprintf(stderr, "decode failed at step %u\n", step);
@@ -1033,9 +1054,9 @@ int main(int argc, char** argv) {
     if (dump.routes)
       std::fclose(dump.routes);
     Report("evaluated");
-    ds41_decoder_destroy(decoder);
+    md41_decoder_destroy(decoder);
   }
-  ds41_engine_close(engine);
+  md41_engine_close(engine);
   Report("closed");
   return 0;
 }

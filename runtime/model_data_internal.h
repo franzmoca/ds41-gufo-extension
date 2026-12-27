@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/platform/mapped_file.hpp>
 
 #include "model.h"
 #include "tensor_types.h"
@@ -24,7 +25,7 @@ inline constexpr uint32_t DS41_N_OUT_GROUP = 8;
 inline constexpr uint32_t DS41_N_LORA_Q = 1280;
 inline constexpr uint32_t DS41_N_LORA_O = 1024;
 /* Routed experts per layer of the full model. Expert-pruned builds keep
- * fewer (ds41_weights::n_expert, from the GGUF); buffers are sized for this
+ * fewer (md41_weights::n_expert, from the GGUF); buffers are sized for this
  * many. */
 inline constexpr uint32_t DS41_MAX_EXPERT = 384;
 inline constexpr uint32_t DS41_N_EXPERT_USED = 6;
@@ -78,37 +79,44 @@ inline constexpr float DS41_ROPE_YARN_BETA_SLOW = 1.0F;
 inline constexpr float DS41_COMPRESS_ROPE_FREQ_BASE = 160000.0F;
 inline constexpr uint64_t DS41_ROPE_ORIG_CTX = 65536;
 
-struct ds41_str {
+struct md41_str {
   const char* ptr;
   uint64_t len;
 };
 
-struct ds41_kv {
-  ds41_str key;
+struct md41_kv {
+  md41_str key;
   uint32_t type;
   uint64_t value_pos;
 };
 
-struct ds41_tensor {
-  ds41_str name;
+struct md41_tensor {
+  md41_str name;
   uint32_t ndim;
+  /* A TP2 rank's slice (md41_tensor_take_rank_rows): the rows (dim[1]) of
+   * the whole tensor, 0 for the whole tensor. In the padding after `ndim`. */
+  uint32_t full_rows;
   uint64_t dim[DS41_MAX_DIMS];
   uint32_t type;
+  /* A TP2 slice's first row in the whole tensor. In the padding after
+   * `type`. */
+  uint32_t first_row;
   uint64_t rel_offset;
   uint64_t abs_offset;
   uint64_t elements;
   uint64_t bytes;
 };
 
-/* A split GGUF is mapped as one contiguous read-only range: shard i starts at
- * shard_offset[i], so tensor abs_offset addresses the whole model and the
- * resident upload path sees a single map. */
-struct ds41_model {
-  int fd;
-  const uint8_t* map;
-  uint64_t size;
+/* A split GGUF maps each shard on its own. Tensor abs_offset addresses one
+ * combined layout where shard i starts at shard_offset[i], with a gap between
+ * shards, so an offset names its shard and merged upload spans never cross a
+ * file; md41_model_bytes() turns it into a host pointer. */
+struct md41_model {
+  uint64_t size;  // the combined layout's extent
   uint32_t n_shards;
-  int shard_fd[DS41_MAX_SHARDS];
+  gufo::platform::PlatformFile shard_fd[DS41_MAX_SHARDS];
+  gufo::platform::RawMappedFile shard_map[DS41_MAX_SHARDS];
+  const uint8_t* shard_data[DS41_MAX_SHARDS];
   uint64_t shard_offset[DS41_MAX_SHARDS];
   uint64_t shard_size[DS41_MAX_SHARDS];
   uint32_t version;
@@ -117,57 +125,64 @@ struct ds41_model {
   uint64_t alignment;
   uint64_t tensor_data_pos;
   uint64_t max_tensor_bytes;
-  ds41_kv* kv;
-  ds41_tensor* tensors;
+  md41_kv* kv;
+  md41_tensor* tensors;
 };
 
-struct ds41_layer_weights {
-  ds41_tensor* hc_attn_fn;
-  ds41_tensor* hc_attn_scale;
-  ds41_tensor* hc_attn_base;
-  ds41_tensor* attn_norm;
-  ds41_tensor* attn_q_a;
-  ds41_tensor* attn_q_a_norm;
-  ds41_tensor* attn_q_b;
-  ds41_tensor* attn_kv;
-  ds41_tensor* attn_kv_a_norm;
-  ds41_tensor* attn_sinks;
-  ds41_tensor* attn_output_a;
-  ds41_tensor* attn_output_b;
+/* The host bytes at abs_offset, which lies inside one shard. */
+inline const uint8_t* md41_model_bytes(const md41_model* m, uint64_t abs_offset) {
+  uint32_t s = 0;
+  while (s + 1 < m->n_shards && abs_offset >= m->shard_offset[s + 1]) s++;
+  return m->shard_data[s] + (abs_offset - m->shard_offset[s]);
+}
+
+struct md41_layer_weights {
+  md41_tensor* hc_attn_fn;
+  md41_tensor* hc_attn_scale;
+  md41_tensor* hc_attn_base;
+  md41_tensor* attn_norm;
+  md41_tensor* attn_q_a;
+  md41_tensor* attn_q_a_norm;
+  md41_tensor* attn_q_b;
+  md41_tensor* attn_kv;
+  md41_tensor* attn_kv_a_norm;
+  md41_tensor* attn_sinks;
+  md41_tensor* attn_output_a;
+  md41_tensor* attn_output_b;
   /* KV sources only; the gate exists for ratio 2. */
-  ds41_tensor* attn_compressor_kv;
-  ds41_tensor* attn_compressor_gate;
-  ds41_tensor* attn_compressor_norm;
+  md41_tensor* attn_compressor_kv;
+  md41_tensor* attn_compressor_gate;
+  md41_tensor* attn_compressor_norm;
   /* Index sources; attn_k / k_norm only on KV sources (index keys). */
-  ds41_tensor* indexer_attn_q_b;
-  ds41_tensor* indexer_proj;
-  ds41_tensor* indexer_attn_k;
-  ds41_tensor* indexer_k_norm;
+  md41_tensor* indexer_attn_q_b;
+  md41_tensor* indexer_proj;
+  md41_tensor* indexer_attn_k;
+  md41_tensor* indexer_k_norm;
   /* Engram layers; their table rows live in the Engram GGUF. engram_gate
    * is the F32 product of the checkpoint's BF16 q and k. */
-  ds41_tensor* engram_gate;
-  ds41_tensor* engram_kv;
-  ds41_tensor* hc_ffn_fn;
-  ds41_tensor* hc_ffn_scale;
-  ds41_tensor* hc_ffn_base;
-  ds41_tensor* ffn_norm;
-  ds41_tensor* ffn_gate_inp;
-  ds41_tensor* ffn_exp_probs_b;
+  md41_tensor* engram_gate;
+  md41_tensor* engram_kv;
+  md41_tensor* hc_ffn_fn;
+  md41_tensor* hc_ffn_scale;
+  md41_tensor* hc_ffn_base;
+  md41_tensor* ffn_norm;
+  md41_tensor* ffn_gate_inp;
+  md41_tensor* ffn_exp_probs_b;
   /* The gate's bias for image positions (bias_vl). */
-  ds41_tensor* ffn_exp_probs_b_vl;
-  ds41_tensor* ffn_gate_exps;
-  ds41_tensor* ffn_up_exps;
-  ds41_tensor* ffn_down_exps;
-  ds41_tensor* ffn_gate_shexp;
-  ds41_tensor* ffn_up_shexp;
-  ds41_tensor* ffn_down_shexp;
+  md41_tensor* ffn_exp_probs_b_vl;
+  md41_tensor* ffn_gate_exps;
+  md41_tensor* ffn_up_exps;
+  md41_tensor* ffn_down_exps;
+  md41_tensor* ffn_gate_shexp;
+  md41_tensor* ffn_up_shexp;
+  md41_tensor* ffn_down_shexp;
 };
 
-struct ds41_weights {
-  ds41_tensor* token_embd;
-  ds41_tensor* output_norm;
-  ds41_tensor* output;
-  ds41_layer_weights layer[DS41_MAX_LAYER];
+struct md41_weights {
+  md41_tensor* token_embd;
+  md41_tensor* output_norm;
+  md41_tensor* output;
+  md41_layer_weights layer[DS41_MAX_LAYER];
   /* Routed experts per layer: DS41_MAX_EXPERT, or fewer in an expert-pruned
    * build. Every router, bias and expert tensor holds this many. */
   uint32_t n_expert;
@@ -183,26 +198,52 @@ struct ds41_weights {
   int64_t engram_multipliers[DS41_N_ENGRAM_LAYER * DS41_ENGRAM_MAX_NGRAM];
 };
 
-/* The Engram GGUF, the last shard of a build: one table of every Engram
+/* The Engram GGUF, one shard of a build: one table of every Engram
  * layer's rows, kept on disk and read row by row. */
-struct ds41_engram_tables {
-  ds41_model file;
-  const ds41_tensor* table;
+class EngramRowCache;
+struct md41_engram_tables {
+  md41_model file;
+  const md41_tensor* table;
   uint64_t row_bytes;
+  EngramRowCache* rows;  // rows read before (engram_row_cache.h)
 };
 
-using token_vec = ds41_tokens;
+using token_vec = md41_tokens;
 
-uint32_t ds41_layer_compress_ratio(uint32_t layer);
-bool ds41_layer_is_kv_source(uint32_t layer);
-bool ds41_layer_is_index_source(uint32_t layer);
+uint32_t md41_layer_compress_ratio(uint32_t layer);
+bool md41_layer_is_kv_source(uint32_t layer);
+bool md41_layer_is_index_source(uint32_t layer);
 /* Index into DS41_ENGRAM_LAYERS, or -1 when the layer has no Engram. */
-int ds41_layer_engram_slot(uint32_t layer);
-void* ds41_xcalloc(size_t count, size_t size);
-void* ds41_xmalloc(size_t size);
-double ds41_now_seconds(void);
-uint64_t ds41_align_up(uint64_t value, uint64_t alignment);
-const char* ds41_tensor_type_name(uint32_t type);
-uint64_t ds41_routed_expert_row_bytes(const ds41_tensor* tensor);
+int md41_layer_engram_slot(uint32_t layer);
+void* md41_xcalloc(size_t count, size_t size);
+void* md41_xmalloc(size_t size);
+double md41_now_seconds(void);
+uint64_t md41_align_up(uint64_t value, uint64_t alignment);
+const char* md41_tensor_type_name(uint32_t type);
+uint64_t md41_routed_expert_row_bytes(const md41_tensor* tensor);
+/* Binds every tensor of the V4.1 layout in `m` into `w` and checks its type and
+ * shape, throwing std::runtime_error for an unsupported or misshapen tensor.
+ * Reads no tensor data and no metadata. */
+void md41_weights_bind_tensors(md41_weights* w, const md41_model* m,
+                               uint32_t n_expert);
+/* Narrows `t` to the contiguous rows (dim[1]) that TP2 rank `rank` computes:
+ * rank 0 the first `rank0_rows`, rank 1 the rest; for a 3-D expert tensor
+ * those rows of each expert, whose experts then lie
+ * md41_tensor_expert_stride apart. Throws std::runtime_error when the split
+ * is not on whole rows. */
+void md41_tensor_take_rank_rows(md41_tensor* t, uint32_t rank,
+                                uint64_t rank0_rows);
+inline bool md41_tensor_is_slice(const md41_tensor* t) {
+  return t->full_rows != 0;
+}
+/* The rows of the whole tensor, also for a rank's slice of it. */
+inline uint64_t md41_tensor_full_rows(const md41_tensor* t) {
+  return t->full_rows ? t->full_rows : t->dim[1];
+}
+/* File bytes from one expert of a 3-D expert tensor to the next: the whole
+ * expert's, also for a rank's slice of it. */
+inline uint64_t md41_tensor_expert_stride(const md41_tensor* t) {
+  return t->bytes / t->dim[2] / t->dim[1] * md41_tensor_full_rows(t);
+}
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_RUNTIME_MODEL_DATA_INTERNAL_H_

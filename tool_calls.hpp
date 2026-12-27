@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <gufo/ext/text.hpp>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,11 +11,9 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/text.hpp>
-
 #include "chat_template.hpp"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 /// The literals that frame a DeepSeek tool invocation. AppendToolCalls renders
 /// with the canonical member of each spelling family, and
@@ -62,6 +61,6 @@ void ScanDeepSeekToolCalls(
     std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
     bool partial = false);
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_TOOL_CALLS_HPP_

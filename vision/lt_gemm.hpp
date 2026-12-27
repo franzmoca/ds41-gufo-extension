@@ -1,6 +1,6 @@
-// Cached hipBLASLt BF16 GEMM plans for the vision encoder: the heuristic path of
-// Gufo's Qwen HipblasLtGemm (src/families/qwen/kernels/hipblaslt_gemm.hip), with
-// the same rank selection and no plan database, tuning or telemetry.
+// Cached hipBLASLt BF16 GEMM plans for the vision encoder: the heuristic path
+// of Gufo's Qwen HipblasLtGemm (src/families/qwen/kernels/hipblaslt_gemm.hip),
+// with the same rank selection and no plan database, tuning or telemetry.
 #ifndef DEEPSEEK41FLASH_VISION_LT_GEMM_HPP_
 #define DEEPSEEK41FLASH_VISION_LT_GEMM_HPP_
 
@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <memory>
 
-namespace gufo::models::deepseek_v41_flash::vision {
+namespace gufo::models::deepseek41_multidrive::vision {
 
 class LtGemm {
 public:
@@ -29,6 +29,6 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace gufo::models::deepseek_v41_flash::vision
+}  // namespace gufo::models::deepseek41_multidrive::vision
 
 #endif  // DEEPSEEK41FLASH_VISION_LT_GEMM_HPP_

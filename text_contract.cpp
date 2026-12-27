@@ -4,7 +4,7 @@
 
 #include "tool_calls.hpp"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 const sampling::JsonConstraint::ToolSyntax& ToolGrammarSyntax() {
   static const sampling::JsonConstraint::ToolSyntax syntax{
@@ -60,4 +60,4 @@ std::optional<sampling::TextSamplingDefaults> ProbeSamplingDefaults(
   return SamplingDefaults();
 }
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive

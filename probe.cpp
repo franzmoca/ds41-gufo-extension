@@ -4,7 +4,7 @@
 #include <string>
 #include <system_error>
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 bool ProbeDeepSeek41Gguf(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture").value_or("") ==
@@ -28,4 +28,4 @@ bool ProbeDeepSeek41(std::string_view model_root) {
   }
 }
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive

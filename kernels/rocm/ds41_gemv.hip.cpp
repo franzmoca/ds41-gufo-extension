@@ -12,99 +12,20 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 
+#include "ds41_draw.hpp"
+#include "ds41_gemv_formats.hpp"
 #include "ds41_gemv_tasks.hpp"
+#include "ds41_launch.hpp"
 #include "ds41_v41.h"
 
 namespace {
 
-using namespace ds41_gemv_tasks;
+using namespace md41_gemv_tasks;
 
 constexpr int kWave = 32;
 constexpr int kWaves = 8;
-
-template <int kType>
-struct Format;
-template <>
-struct Format<13> {  // Q5_K
-  static constexpr int kBlockBytes = 176;
-  static constexpr int kTasks = 8;
-  using Raw = RawQ45K;
-  using SplitRaw = Raw;
-  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) { return LoadQ45K<true>(b, t); }
-  static __device__ __forceinline__ Raw LoadSplit(const uint8_t* b, int t) { return Load(b, t); }
-  static __device__ __forceinline__ void DecodeSplit(const Raw& r, int t, float (&w)[32]) { Decode(r, t, w); }
-  static __device__ __forceinline__ void Decode(const Raw& r, int t, float (&w)[32]) { DecodeQ45K<true>(r, t, w); }
-  static __device__ __forceinline__ void Decode(const uint8_t* b, int t, float (&w)[32]) { DecodeQ45K<true>(b, t, w); }
-  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32], int t, const float* x) {
-    return DotQ45K(acc, w, t, x);
-  }
-};
-template <>
-struct Format<12> {  // Q4_K (DSpark drafter projections)
-  static constexpr int kBlockBytes = 144;
-  static constexpr int kTasks = 8;
-  using Raw = RawQ45K;
-  using SplitRaw = Raw;
-  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) { return LoadQ45K<false>(b, t); }
-  static __device__ __forceinline__ Raw LoadSplit(const uint8_t* b, int t) { return Load(b, t); }
-  static __device__ __forceinline__ void DecodeSplit(const Raw& r, int t, float (&w)[32]) { Decode(r, t, w); }
-  static __device__ __forceinline__ void Decode(const Raw& r, int t, float (&w)[32]) { DecodeQ45K<false>(r, t, w); }
-  static __device__ __forceinline__ void Decode(const uint8_t* b, int t, float (&w)[32]) { DecodeQ45K<false>(b, t, w); }
-  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32], int t, const float* x) {
-    return DotQ45K(acc, w, t, x);
-  }
-};
-template <>
-struct Format<14> {  // Q6_K (Unsloth's dense projections)
-  static constexpr int kBlockBytes = 210;
-  static constexpr int kTasks = 8;
-  using SplitRaw = RawQ6K32;
-  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b, int t) { return LoadQ6K32(b, t); }
-  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& r, int t, float (&w)[32]) {
-    DecodeQ6K32(r, t, w);
-  }
-  static __device__ __forceinline__ void Decode(const uint8_t* b, int t, float (&w)[32]) { DecodeQ6K32(b, t, w); }
-  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32], int t, const float* x) {
-    const float* xv = x + OffsetQ6K32(t);
-    acc = Accumulate<16>(acc, w, xv);
-    return Accumulate<16>(acc, w + 16, xv + 32);
-  }
-};
-struct RawQ8_0 {
-  uint32_t r[9];
-};
-template <>
-struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
-  static constexpr int kBlockBytes = 272;
-  static constexpr int kTasks = 8;
-  /* The split kernel's register ring: the nine words around block t, decoded
-   * as DecodeQ8_0 does. */
-  struct SplitRaw : RawQ8_0 {};
-  static __device__ __forceinline__ SplitRaw LoadSplit(const uint8_t* b, int t) {
-    const auto* words = reinterpret_cast<const uint32_t*>(b + 34 * t - (t & 1 ? 2 : 0));
-    SplitRaw r;
-#pragma unroll
-    for (int i = 0; i < 9; ++i) r.r[i] = words[i];
-    return r;
-  }
-  static __device__ __forceinline__ void DecodeSplit(const SplitRaw& raw, int t, float (&w)[32]) {
-    const bool odd = (t & 1) != 0;
-    const float d = HalfBits(odd ? raw.r[0] >> 16 : raw.r[0]);
-    uint32_t qs[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) qs[i] = odd ? raw.r[i + 1] : __builtin_amdgcn_alignbyte(raw.r[i + 1], raw.r[i], 2);
-    const auto* q = reinterpret_cast<const int8_t*>(qs);
-#pragma unroll
-    for (int i = 0; i < 32; ++i) w[i] = d * static_cast<float>(q[i]);
-  }
-  static __device__ __forceinline__ void Decode(const uint8_t* b, int t, float (&w)[32]) {
-    DecodeQ8_0(b + 34 * t, (t & 1) != 0, w);
-  }
-  static __device__ __forceinline__ float Dot(float acc, const float (&w)[32], int t, const float* x) {
-    return Accumulate<32>(acc, w, x + 32 * t);
-  }
-};
 
 /* Row r of token c reads x + c * x_stride + (r / rows_per_x) * k, for the
  * first n <= kCols tokens. Rows from m1 on come from w2 and go to y2 (row
@@ -113,12 +34,13 @@ struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
  * in the same pass, and row r stores silu(min(gate, limit)) * clamp(up,
  * +-limit). Each lane decodes its weights once for all tokens; every token
  * sees the FMA order of a single-token pass. */
-template <int kType, int S, bool kSwiGLU, int kCols>
-__global__ void __launch_bounds__(kWave* kWaves)
-    gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up, float limit,
-                const float* __restrict__ x, uint64_t x_stride, float* __restrict__ y, uint32_t y_stride, uint32_t m,
-                uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2, float* __restrict__ y2, uint32_t m1,
-                uint32_t n) {
+template<int kType, int S, bool kSwiGLU, int kCols>
+__device__ __forceinline__ void gemv_rows(
+    uint32_t block, const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ w_up, float limit, const float* __restrict__ x,
+    uint64_t x_stride, float* __restrict__ y, uint32_t y_stride, uint32_t m,
+    uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
+    float* __restrict__ y2, uint32_t m1, uint32_t n) {
   using F = Format<kType>;
   constexpr int kRowsPerWave = kWave / F::kTasks;
   constexpr int kGroups = kWaves / S;
@@ -129,13 +51,15 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const int group = wave / S;
   const int slice = wave % S;
   const int t = lane % F::kTasks;
-  const uint32_t row = (blockIdx.x * kGroups + group) * kRowsPerWave + lane / F::kTasks;
+  const uint32_t row =
+      (block * kGroups + group) * kRowsPerWave + lane / F::kTasks;
   const uint32_t blocks_per_row = k / 256;
   float acc[kCols] = {};
   float acc_up[kCols] = {};
   const bool second = row >= m1;
   if (row < m) {
-    const uint64_t offset = (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
+    const uint64_t offset =
+        (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
     const uint8_t* base = (second ? w2 : w) + offset;
     const float* xr = x + (uint64_t)(row / rows_per_x) * k;
     if constexpr (kCols > 1 && requires { typename F::Raw; }) {
@@ -145,24 +69,64 @@ __global__ void __launch_bounds__(kWave* kWaves)
       typename F::Raw next{}, next_up{};
       if (slice < (int)blocks_per_row) {
         next = F::Load(base + (uint64_t)slice * F::kBlockBytes, t);
-        if constexpr (kSwiGLU) next_up = F::Load(base_up + (uint64_t)slice * F::kBlockBytes, t);
+        if constexpr (kSwiGLU)
+          next_up = F::Load(base_up + (uint64_t)slice * F::kBlockBytes, t);
       }
       for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
         const typename F::Raw raw = next, raw_up = next_up;
         if (blk + S < blocks_per_row) {
           next = F::Load(base + (uint64_t)(blk + S) * F::kBlockBytes, t);
-          if constexpr (kSwiGLU) next_up = F::Load(base_up + (uint64_t)(blk + S) * F::kBlockBytes, t);
+          if constexpr (kSwiGLU)
+            next_up =
+                F::Load(base_up + (uint64_t)(blk + S) * F::kBlockBytes, t);
         }
         float wv[32];
         F::Decode(raw, t, wv);
 #pragma unroll
         for (int c = 0; c < kCols; ++c)
-          if (c < (int)n) acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
+          if (c < (int)n)
+            acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
         if constexpr (kSwiGLU) {
           F::Decode(raw_up, t, wv);
 #pragma unroll
           for (int c = 0; c < kCols; ++c)
-            if (c < (int)n) acc_up[c] = F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
+            if (c < (int)n)
+              acc_up[c] =
+                  F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
+        }
+      }
+    } else if constexpr (kCols > 1 && kType == 8) {
+      /* Multi-row Q8_0 (plain n=2, fused SwiGLU n=2..4): software-pipeline
+       * the next block's weight loads ahead of decoding and FMAs. */
+      const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
+      using RawT = typename F::SplitRaw;
+      RawT next{}, next_up{};
+      if (slice < (int)blocks_per_row) {
+        next = F::LoadSplit(base + (uint64_t)slice * F::kBlockBytes, t);
+        if constexpr (kSwiGLU)
+          next_up = F::LoadSplit(base_up + (uint64_t)slice * F::kBlockBytes, t);
+      }
+      for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
+        const RawT raw = next, raw_up = next_up;
+        if (blk + S < blocks_per_row) {
+          next = F::LoadSplit(base + (uint64_t)(blk + S) * F::kBlockBytes, t);
+          if constexpr (kSwiGLU)
+            next_up =
+                F::LoadSplit(base_up + (uint64_t)(blk + S) * F::kBlockBytes, t);
+        }
+        float wv[32];
+        F::DecodeSplit(raw, t, wv);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+          if (c < (int)n)
+            acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
+        if constexpr (kSwiGLU) {
+          F::DecodeSplit(raw_up, t, wv);
+#pragma unroll
+          for (int c = 0; c < kCols; ++c)
+            if (c < (int)n)
+              acc_up[c] =
+                  F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
         }
       }
     } else if constexpr (kCols == 1 && kType == 8) {
@@ -177,9 +141,11 @@ __global__ void __launch_bounds__(kWave* kWaves)
         RawT r_up[kSwiGLU ? U : 1];
 #pragma unroll
         for (int u = 0; u < U; ++u) {
-          r[u] = F::LoadSplit(base + (uint64_t)(blk + u * S) * F::kBlockBytes, t);
+          r[u] =
+              F::LoadSplit(base + (uint64_t)(blk + u * S) * F::kBlockBytes, t);
           if constexpr (kSwiGLU)
-            r_up[u] = F::LoadSplit(base_up + (uint64_t)(blk + u * S) * F::kBlockBytes, t);
+            r_up[u] = F::LoadSplit(
+                base_up + (uint64_t)(blk + u * S) * F::kBlockBytes, t);
         }
 #pragma unroll
         for (int u = 0; u < U; ++u) {
@@ -195,7 +161,8 @@ __global__ void __launch_bounds__(kWave* kWaves)
       for (; blk < blocks_per_row; blk += S) {
         const RawT r = F::LoadSplit(base + (uint64_t)blk * F::kBlockBytes, t);
         RawT r_up{};
-        if constexpr (kSwiGLU) r_up = F::LoadSplit(base_up + (uint64_t)blk * F::kBlockBytes, t);
+        if constexpr (kSwiGLU)
+          r_up = F::LoadSplit(base_up + (uint64_t)blk * F::kBlockBytes, t);
         float wv[32];
         F::DecodeSplit(r, t, wv);
         acc[0] = F::Dot(acc[0], wv, t, xr + blk * 256);
@@ -206,49 +173,63 @@ __global__ void __launch_bounds__(kWave* kWaves)
       }
     } else
 #pragma unroll 2
-    for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
-      float wv[32];
-      F::Decode(base + (uint64_t)blk * F::kBlockBytes, t, wv);
-#pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        if (kCols == 1 || c < (int)n) acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
-      if constexpr (kSwiGLU) {
-        F::Decode(w_up + offset + (uint64_t)blk * F::kBlockBytes, t, wv);
+      for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
+        float wv[32];
+        F::Decode(base + (uint64_t)blk * F::kBlockBytes, t, wv);
 #pragma unroll
         for (int c = 0; c < kCols; ++c)
-          if (kCols == 1 || c < (int)n) acc_up[c] = F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
+          if (kCols == 1 || c < (int)n)
+            acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
+        if constexpr (kSwiGLU) {
+          F::Decode(w_up + offset + (uint64_t)blk * F::kBlockBytes, t, wv);
+#pragma unroll
+          for (int c = 0; c < kCols; ++c)
+            if (kCols == 1 || c < (int)n)
+              acc_up[c] =
+                  F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
+        }
       }
-    }
   }
 #pragma unroll
   for (int c = 0; c < kCols; ++c) {
 #pragma unroll
     for (int offset = F::kTasks / 2; offset > 0; offset >>= 1) {
       acc[c] += __shfl_xor(acc[c], offset, kWave);
-      if constexpr (kSwiGLU) acc_up[c] += __shfl_xor(acc_up[c], offset, kWave);
+      if constexpr (kSwiGLU)
+        acc_up[c] += __shfl_xor(acc_up[c], offset, kWave);
     }
   }
   if constexpr (S > 1) {
 #pragma unroll
     for (int c = 0; c < kCols; ++c) {
       partial[c][wave][lane] = acc[c];
-      if constexpr (kSwiGLU) partial_up[c][wave][lane] = acc_up[c];
+      if constexpr (kSwiGLU)
+        partial_up[c][wave][lane] = acc_up[c];
     }
     __syncthreads();
-    if (slice != 0) return;
+    if (slice != 0)
+      return;
+    {
+/* The slices add in wave order whatever inlines this body: reassociation
+ * would otherwise pick the order per caller. */
+#pragma clang fp reassociate(off)
 #pragma unroll
-    for (int c = 0; c < kCols; ++c) {
+      for (int c = 0; c < kCols; ++c) {
 #pragma unroll
-      for (int s = 1; s < S; ++s) {
-        acc[c] += partial[c][wave + s][lane];
-        if constexpr (kSwiGLU) acc_up[c] += partial_up[c][wave + s][lane];
+        for (int s = 1; s < S; ++s) {
+          acc[c] += partial[c][wave + s][lane];
+          if constexpr (kSwiGLU)
+            acc_up[c] += partial_up[c][wave + s][lane];
+        }
       }
     }
   }
-  if (t != 0 || row >= m) return;
+  if (t != 0 || row >= m)
+    return;
 #pragma unroll
   for (int c = 0; c < kCols; ++c) {
-    if (kCols > 1 && c >= (int)n) break;
+    if (kCols > 1 && c >= (int)n)
+      break;
     if constexpr (kSwiGLU) {
       float g = acc[c];
       float u = acc_up[c];
@@ -265,6 +246,93 @@ __global__ void __launch_bounds__(kWave* kWaves)
   }
 }
 
+template<int kType, int S, bool kSwiGLU, int kCols>
+__global__ void __launch_bounds__(kWave* kWaves)
+    gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up,
+                float limit, const float* __restrict__ x, uint64_t x_stride,
+                float* __restrict__ y, uint32_t y_stride, uint32_t m,
+                uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
+                float* __restrict__ y2, uint32_t m1, uint32_t n,
+                const uint32_t* after, uint32_t count) {
+  if constexpr (kSwiGLU && kCols == 1)
+    if (after)
+      md41_ticket_wait(after, count);
+  gemv_rows<kType, S, kSwiGLU, kCols>(blockIdx.x, w, w_up, limit, x, x_stride,
+                                      y, y_stride, m, k, rows_per_x, w2, y2, m1,
+                                      n);
+}
+
+/* One launch's counters of gemv_chain_kernel, a cache line. */
+struct ChainState {
+  uint32_t claim_a, done_a, claim_b, pad[13];
+};
+
+/* y1 = A x (with kSwiGLU, the SwiGLU of A x and wa_up x), then y2 = B y1,
+ * for one token in one launch: between two launches the memory idles while
+ * the first one's last workgroups finish and the second one's start (wo_a
+ * then wo_b as two bridged launches 343 us, here 331 us). kChainBlocks
+ * workgroups stay resident and claim row tiles from atomic counters, the
+ * tiles gemv_kernel's workgroups take; once every tile of A is stored they
+ * claim B's. A workgroup that starts late finds the counters past the end
+ * and leaves, so no workgroup waits on one that has not started. Each row
+ * sums as in gemv_kernel<kType, SA, kSwiGLU, 1> and <kType, SB, false, 1>.
+ * Launches take kChainStates states in turn and clear the one two turns ahead:
+ * neighbouring launches may overlap (with tickets), but an ordinary launch
+ * always separates a launch from the second one after it. */
+constexpr uint32_t kChainBlocks = 48;
+constexpr uint32_t kChainStates = 4;
+
+template<int kType, int SA, bool kSwiGLU, int SB>
+__global__ void __launch_bounds__(kWave* kWaves)
+    gemv_chain_kernel(const uint8_t* __restrict__ wa,
+                      const uint8_t* __restrict__ wa_up, float limit,
+                      const float* __restrict__ x, float* __restrict__ y1,
+                      uint32_t ma, uint32_t ka, uint32_t rows_per_x,
+                      const uint8_t* __restrict__ wb, float* __restrict__ y2,
+                      uint32_t mb, uint32_t tiles_a, uint32_t tiles_b,
+                      ChainState* state, ChainState* other, uint32_t* posted,
+                      const uint32_t* after, uint32_t count) {
+  if (after)
+    md41_ticket_wait(after, count);
+  __shared__ uint32_t tile;
+  if (threadIdx.x == 0) {
+    other->claim_a = 0;
+    other->done_a = 0;
+    other->claim_b = 0;
+  }
+  for (bool stored = false;; stored = true) {
+    /* All of the previous tile's rows are stored before it counts as done. */
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      if (stored)
+        atomicAdd(&state->done_a, 1u);
+      tile = atomicAdd(&state->claim_a, 1u);
+    }
+    __syncthreads();
+    const uint32_t block = tile;
+    if (block >= tiles_a)
+      break;
+    gemv_rows<kType, SA, kSwiGLU, 1>(block, wa, wa_up, limit, x, 0, y1, 0, ma,
+                                     ka, rows_per_x, nullptr, nullptr, ma, 1);
+  }
+  if (threadIdx.x == 0) {
+    while (atomicAdd(&state->done_a, 0u) < tiles_a) {
+    }
+  }
+  for (bool stored = false;; stored = true) {
+    if (stored && posted)
+      md41_ticket_post_group(posted);
+    __syncthreads();
+    if (threadIdx.x == 0)
+      tile = atomicAdd(&state->claim_b, 1u);
+    __syncthreads();
+    const uint32_t block = tile;
+    if (block >= tiles_b)
+      break;
+    gemv_rows<kType, SB, false, 1>(block, wb, nullptr, 0.0f, y1, 0, y2, 0, mb,
+                                   ma, mb, nullptr, nullptr, mb, 1);
+  }
+}
 
 /* Several tokens over Q5_K rows. The lane layout above re-reads each
  * block's activations in every wave, eight tasks per load, and at 8 tokens
@@ -279,12 +347,15 @@ __global__ void __launch_bounds__(kWave* kWaves)
  * (their slice results follow the gate's in part) and the last workgroup
  * stores the SwiGLU as the kernel above does. Every row and token matches
  * the kernel above bit for bit. */
-template <int kType, int S, bool kSwiGLU, int kCols>
+template<int kType, int S, bool kSwiGLU, int kCols>
 __global__ void __launch_bounds__(kWave* kWaves)
-    split_gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up, float limit,
-                      const float* __restrict__ x, uint64_t x_stride, float* __restrict__ y, uint32_t y_stride,
-                      uint32_t m, uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
-                      float* __restrict__ y2, uint32_t m1, uint32_t n, float* __restrict__ part,
+    split_gemv_kernel(const uint8_t* __restrict__ w,
+                      const uint8_t* __restrict__ w_up, float limit,
+                      const float* __restrict__ x, uint64_t x_stride,
+                      float* __restrict__ y, uint32_t y_stride, uint32_t m,
+                      uint32_t k, uint32_t rows_per_x,
+                      const uint8_t* __restrict__ w2, float* __restrict__ y2,
+                      uint32_t m1, uint32_t n, float* __restrict__ part,
                       uint32_t* __restrict__ counter) {
   using F = Format<kType>;
   static_assert(F::kTasks == kWaves, "one wave per task");
@@ -299,31 +370,53 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const uint32_t blocks_per_row = k / 256;
   // m1 is a multiple of 32, so a workgroup's rows come from one matrix.
   const bool second = row0 >= m1;
-  const uint64_t offset = (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
+  const uint64_t offset =
+      (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
   const uint8_t* base[kMats];
   base[0] = (second ? w2 : w) + offset;
-  if constexpr (kSwiGLU) base[kMats - 1] = w_up + offset;
+  if constexpr (kSwiGLU)
+    base[kMats - 1] = w_up + offset;
   // rows_per_x is m or a multiple of 32, so a workgroup shares its x row.
   const float* xr = x + (uint64_t)(row0 / rows_per_x) * k;
   float acc[kMats][kCols] = {};
   typename F::SplitRaw next[kMats] = {};
   if (slice < blocks_per_row)
 #pragma unroll
-    for (int i = 0; i < kMats; ++i) next[i] = F::LoadSplit(base[i] + (uint64_t)slice * F::kBlockBytes, t);
+    for (int i = 0; i < kMats; ++i)
+      next[i] = F::LoadSplit(base[i] + (uint64_t)slice * F::kBlockBytes, t);
   for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
     typename F::SplitRaw raw[kMats];
 #pragma unroll
     for (int i = 0; i < kMats; ++i) {
       raw[i] = next[i];
-      if (blk + S < blocks_per_row) next[i] = F::LoadSplit(base[i] + (uint64_t)(blk + S) * F::kBlockBytes, t);
+      if (blk + S < blocks_per_row)
+        next[i] =
+            F::LoadSplit(base[i] + (uint64_t)(blk + S) * F::kBlockBytes, t);
     }
 #pragma unroll
     for (int i = 0; i < kMats; ++i) {
       float wv[32];
       F::DecodeSplit(raw[i], t, wv);
+      const float* xb = xr + blk * 256;
+      int c = 0;
+      if constexpr (kCols >= 4) {
 #pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        if (c < (int)n) acc[i][c] = F::Dot(acc[i][c], wv, t, xr + c * x_stride + blk * 256);
+        for (; c + 4 <= kCols; c += 4) {
+          if (c + 3 < (int)n) {
+            F::Dot4(acc[i] + c, wv, t, xb + c * x_stride, x_stride);
+          } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+              if (c + r < (int)n)
+                acc[i][c + r] =
+                    F::Dot(acc[i][c + r], wv, t, xb + (c + r) * x_stride);
+          }
+        }
+      }
+#pragma unroll
+      for (; c < kCols; ++c)
+        if (c < (int)n)
+          acc[i][c] = F::Dot(acc[i][c], wv, t, xb + c * x_stride);
     }
   }
   /* Xor tree over the tasks: partner offset 4, then 2, then 1. */
@@ -333,39 +426,49 @@ __global__ void __launch_bounds__(kWave* kWaves)
 #pragma unroll
       for (int i = 0; i < kMats; ++i)
 #pragma unroll
-        for (int c = 0; c < kCols; ++c) red[t - offset][i][c][lane] = acc[i][c];
+        for (int c = 0; c < kCols; ++c)
+          red[t - offset][i][c][lane] = acc[i][c];
     __syncthreads();
     if (t < offset)
 #pragma unroll
       for (int i = 0; i < kMats; ++i)
 #pragma unroll
-        for (int c = 0; c < kCols; ++c) acc[i][c] += red[t][i][c][lane];
+        for (int c = 0; c < kCols; ++c)
+          acc[i][c] += red[t][i][c][lane];
     __syncthreads();
   }
-  if (t != 0) return;
+  if (t != 0)
+    return;
   const bool valid = row0 + lane < m;  // part rows are exactly m apart
 #pragma unroll
   for (int i = 0; i < kMats; ++i)
 #pragma unroll
     for (int c = 0; c < kCols; ++c)
-      if (c < (int)n && valid) part[(((uint64_t)i * S + slice) * kCols + c) * m + row0 + lane] = acc[i][c];
+      if (c < (int)n && valid)
+        part[(((uint64_t)i * S + slice) * kCols + c) * m + row0 + lane] =
+            acc[i][c];
   __threadfence();
   uint32_t done = 0;
-  if (lane == 0) done = atomicAdd(&counter[tile], 1u);
-  if (__shfl(done, 0, kWave) != S - 1) return;
+  if (lane == 0)
+    done = atomicAdd(&counter[tile], 1u);
+  if (__shfl(done, 0, kWave) != S - 1)
+    return;
   __threadfence();
-  if (lane == 0) counter[tile] = 0;  // ready for the next launch
-  if (!valid) return;
-#pragma unroll
+  if (lane == 0)
+    counter[tile] = 0;  // ready for the next launch
+  if (!valid)
+    return;
   for (int c = 0; c < kCols; ++c) {
-    if (c >= (int)n) break;
+    if (c >= (int)n)
+      break;
     float total[kMats];
 #pragma unroll
     for (int i = 0; i < kMats; ++i) {
 #pragma unroll
       for (int s = 0; s < S; ++s) {
-        const float v = __hip_atomic_load(&part[(((uint64_t)i * S + s) * kCols + c) * m + row0 + lane],
-                                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float v = __hip_atomic_load(
+            &part[(((uint64_t)i * S + s) * kCols + c) * m + row0 + lane],
+            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         total[i] = s ? total[i] + v : v;
       }
     }
@@ -422,19 +525,24 @@ struct Tokens {
   uint32_t n;
   uint64_t x_stride;
   uint32_t y_stride;
+  /* One token's fused SwiGLU: launched unordered, waiting for these steps. */
+  const md41_v41_ticket* after = nullptr;
 };
 
-template <int kType, int S, int kCols>
-void launch(const void* w, const void* w_up, float limit, const float* x, float* y, uint32_t m, uint32_t k,
-            uint32_t rows_per_x, Second second, Tokens tokens) {
+template<int kType, int S, int kCols>
+void launch(const void* w, const void* w_up, float limit, const float* x,
+            float* y, uint32_t m, uint32_t k, uint32_t rows_per_x,
+            Second second, Tokens tokens) {
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
   const uint32_t blocks = (m + kRows - 1) / kRows;
   const auto* w2 = static_cast<const uint8_t*>(second.w);
-  if constexpr ((kType == 13 || kType == 12 || kType == 8 || kType == 14) && kCols > 1) {
-    /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows from 4,
-     * the fused SwiGLU from 6; below those the lane layout is as fast or
-     * faster. */
-    const bool split = w_up ? kCols >= 6 : kCols >= (kType == 13 || kType == 12 ? 2 : 4);
+  if constexpr ((kType == 13 || kType == 12 || kType == 8 || kType == 14) &&
+                kCols > 1) {
+    /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows
+     * from 4, the fused SwiGLU from 6; below those the lane layout is as fast
+     * or faster. */
+    const bool split =
+        w_up ? kCols >= 6 : kCols >= (kType == 13 || kType == 12 ? 2 : 4);
     if (split && second.m1 % kWave == 0 &&
         (rows_per_x == m || rows_per_x % kWave == 0) &&
         (uint64_t)m * S * kCols * (w_up ? 2 : 1) <= kSplitPartFloats) {
@@ -445,66 +553,91 @@ void launch(const void* w, const void* w_up, float limit, const float* x, float*
         const uint32_t grid = (m + kWave - 1) / kWave * S;
         if (w_up)
           split_gemv_kernel<kType, S, true, kCols><<<grid, kWave * kWaves>>>(
-              wg, wu, limit, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1,
-              tokens.n, scratch.part, scratch.counter);
+              wg, wu, limit, x, tokens.x_stride, y, tokens.y_stride, m, k,
+              rows_per_x, w2, second.y, second.m1, tokens.n, scratch.part,
+              scratch.counter);
         else
           split_gemv_kernel<kType, S, false, kCols><<<grid, kWave * kWaves>>>(
-              wg, nullptr, 0.0f, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1,
-              tokens.n, scratch.part, scratch.counter);
+              wg, nullptr, 0.0f, x, tokens.x_stride, y, tokens.y_stride, m, k,
+              rows_per_x, w2, second.y, second.m1, tokens.n, scratch.part,
+              scratch.counter);
         return;
       }
     }
   }
-  if (w_up)
+  if (w_up && kCols == 1 && tokens.after)
+    (void)md41_launch_unordered(
+        gemv_kernel<kType, S, true, kCols>, dim3(blocks), dim3(kWave * kWaves),
+        static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up),
+        limit, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2,
+        second.y, second.m1, tokens.n, tokens.after->done, tokens.after->count);
+  else if (w_up)
     gemv_kernel<kType, S, true, kCols><<<blocks, kWave * kWaves>>>(
-        static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up), limit, x, tokens.x_stride, y,
-        tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1, tokens.n);
+        static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up),
+        limit, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2,
+        second.y, second.m1, tokens.n, nullptr, 0);
   else
     gemv_kernel<kType, S, false, kCols><<<blocks, kWave * kWaves>>>(
-        static_cast<const uint8_t*>(w), nullptr, 0.0f, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2,
-        second.y, second.m1, tokens.n);
+        static_cast<const uint8_t*>(w), nullptr, 0.0f, x, tokens.x_stride, y,
+        tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1, tokens.n,
+        nullptr, 0);
 }
 
-template <int kType, int kCols>
-bool dispatch_slices(const void* w, const void* w_up, float limit, const float* x, float* y, uint32_t m, uint32_t k,
-                     uint32_t rows_per_x, int slices, Second second, Tokens tokens) {
+template<int kType, int kCols>
+bool dispatch_slices(const void* w, const void* w_up, float limit,
+                     const float* x, float* y, uint32_t m, uint32_t k,
+                     uint32_t rows_per_x, int slices, Second second,
+                     Tokens tokens) {
   switch (slices) {
-  case 1:
-    launch<kType, 1, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second, tokens);
-    return true;
-  case 2:
-    launch<kType, 2, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second, tokens);
-    return true;
-  case 4:
-    launch<kType, 4, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second, tokens);
-    return true;
-  case 8:
-    launch<kType, 8, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second, tokens);
-    return true;
-  default:
-    return false;
+    case 1:
+      launch<kType, 1, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second,
+                              tokens);
+      return true;
+    case 2:
+      launch<kType, 2, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second,
+                              tokens);
+      return true;
+    case 4:
+      launch<kType, 4, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second,
+                              tokens);
+      return true;
+    case 8:
+      launch<kType, 8, kCols>(w, w_up, limit, x, y, m, k, rows_per_x, second,
+                              tokens);
+      return true;
+    default:
+      return false;
   }
 }
 
-template <int kType>
-int dispatch(const void* w, const void* w_up, float limit, const float* x, float* y, uint32_t m, uint32_t k,
-             uint32_t rows_per_x, int slices, Second second, Tokens tokens) {
+template<int kType>
+int dispatch(const void* w, const void* w_up, float limit, const float* x,
+             float* y, uint32_t m, uint32_t k, uint32_t rows_per_x, int slices,
+             Second second, Tokens tokens) {
   bool ok = false;
   if (tokens.n == 1)
-    ok = dispatch_slices<kType, 1>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+    ok = dispatch_slices<kType, 1>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens);
   else if (tokens.n == 2)
-    ok = dispatch_slices<kType, 2>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+    ok = dispatch_slices<kType, 2>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens);
   else if (tokens.n <= 4)
-    ok = dispatch_slices<kType, 4>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+    ok = dispatch_slices<kType, 4>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens);
   else if (tokens.n <= 6)
-    ok = dispatch_slices<kType, 6>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+    ok = dispatch_slices<kType, 6>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens);
   else if (tokens.n <= 8)
-    ok = dispatch_slices<kType, 8>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+    ok = dispatch_slices<kType, 8>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens);
   else if (tokens.n <= 16)
-    ok = dispatch_slices<kType, 16>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
-  if (!ok) return 1;
+    ok = dispatch_slices<kType, 16>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                    slices, second, tokens);
+  if (!ok)
+    return 1;
   const hipError_t err = hipGetLastError();
-  if (err == hipSuccess) return 0;
+  if (err == hipSuccess)
+    return 0;
   fprintf(stderr, "ds41: gemv launch failed: %s\n", hipGetErrorString(err));
   return 1;
 }
@@ -513,44 +646,186 @@ int dispatch(const void* w, const void* w_up, float limit, const float* x, float
 
 namespace {
 
-int run(int type, const void* w, const void* w_up, float limit, const float* x, float* y, uint32_t m, uint32_t k,
-        uint32_t rows_per_x, int slices, Second second, Tokens tokens) {
-  if (k % 256 != 0 || m == 0 || tokens.n == 0 || tokens.n > DS41_V41_GEMV_MAX_TOKENS) return 1;
-  if (rows_per_x == 0) rows_per_x = m;
-  if (slices <= 0) slices = 8;
-  if (!second.w) second.m1 = m;
-  switch (type) {
-  case 13:
-    return dispatch<13>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
-  case 8:
-    return dispatch<8>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
-  case 12:
-    return dispatch<12>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
-  case 14:
-    return dispatch<14>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
-  default:
+int run(int type, const void* w, const void* w_up, float limit, const float* x,
+        float* y, uint32_t m, uint32_t k, uint32_t rows_per_x, int slices,
+        Second second, Tokens tokens) {
+  if (k % 256 != 0 || m == 0 || tokens.n == 0 ||
+      tokens.n > DS41_V41_GEMV_MAX_TOKENS)
     return 1;
+  if (rows_per_x == 0)
+    rows_per_x = m;
+  if (slices <= 0)
+    slices = 8;
+  if (!second.w)
+    second.m1 = m;
+  switch (type) {
+    case 13:
+      return dispatch<13>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
+                          second, tokens);
+    case 8:
+      return dispatch<8>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second,
+                         tokens);
+    case 12:
+      return dispatch<12>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
+                          second, tokens);
+    case 14:
+      return dispatch<14>(w, w_up, limit, x, y, m, k, rows_per_x, slices,
+                          second, tokens);
+    default:
+      return 1;
   }
+}
+
+/* Weight bytes of an m x k matrix of a run() type. */
+uint64_t matrix_bytes(int type, uint32_t m, uint32_t k) {
+  const uint64_t blocks = (uint64_t)m * (k / 256);
+  switch (type) {
+    case 13:
+      return blocks * Format<13>::kBlockBytes;
+    case 8:
+      return blocks * Format<8>::kBlockBytes;
+    case 12:
+      return blocks * Format<12>::kBlockBytes;
+    case 14:
+      return blocks * Format<14>::kBlockBytes;
+    default:
+      return 0;
+  }
+}
+
+/* run(), then the bridge after a launch that streams `bytes`. */
+int run_bridged(uint64_t bytes, int type, const void* w, const void* w_up,
+                float limit, const float* x, float* y, uint32_t m, uint32_t k,
+                uint32_t rows_per_x, int slices, Second second, Tokens tokens) {
+  const int rc =
+      run(type, w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens);
+  if (rc == 0)
+    md41_v41_bridge(bytes);
+  return rc;
 }
 
 }  // namespace
 
-extern "C" int ds41_v41_gemv(int type, const void* w, const float* x, float* y, uint32_t m, uint32_t k,
-                             uint32_t rows_per_x, int slices, uint32_t n, uint64_t x_stride, uint32_t y_stride) {
-  return run(type, w, nullptr, 0.0f, x, y, m, k, rows_per_x, slices, Second{nullptr, nullptr, 0},
-             Tokens{n, x_stride, y_stride});
+extern "C" int md41_v41_gemv(int type, const void* w, const float* x, float* y,
+                             uint32_t m, uint32_t k, uint32_t rows_per_x,
+                             int slices, uint32_t n, uint64_t x_stride,
+                             uint32_t y_stride) {
+  return run_bridged(matrix_bytes(type, m, k), type, w, nullptr, 0.0f, x, y, m,
+                     k, rows_per_x, slices, Second{nullptr, nullptr, 0},
+                     Tokens{n, x_stride, y_stride});
 }
 
-extern "C" int ds41_v41_gemv_pair(int type, const void* w1, float* y1, uint32_t m1, const void* w2, float* y2,
-                                  uint32_t m2, const float* x, uint32_t k, int slices, uint32_t n) {
-  if (!w2 || m2 == 0) return 1;
-  return run(type, w1, nullptr, 0.0f, x, y1, m1 + m2, k, 0, slices, Second{w2, y2, m1}, Tokens{n, k, m1});
+namespace {
+
+/* The states of the chain launches, zeroed; null when the
+ * allocation fails. */
+ChainState* chain_states() {
+  static ChainState* const states = [] {
+    ChainState* s = nullptr;
+    if (hipMalloc(&s, kChainStates * sizeof(ChainState)) != hipSuccess ||
+        hipMemset(s, 0, kChainStates * sizeof(ChainState)) != hipSuccess ||
+        hipDeviceSynchronize() != hipSuccess) {
+      (void)hipGetLastError();
+      s = nullptr;
+    }
+    return s;
+  }();
+  return states;
 }
 
-extern "C" int ds41_v41_gemv_swiglu(int type, const void* gate, const void* up, const float* x, float* y, uint32_t m,
-                                    uint32_t k, float limit, int slices, uint32_t n) {
-  if (!up) return 1;
-  return run(type, gate, up, limit, x, y, m, k, 0, slices, Second{nullptr, nullptr, 0}, Tokens{n, k, m});
+std::mutex chain_mutex;
+uint32_t chain_turn = 0;  // guarded by chain_mutex
+
+template<int kType, int SA, bool kSwiGLU, int SB>
+int launch_chain(const void* wa, const void* wa_up, float limit, const float* x,
+                 float* y1, uint32_t ma, uint32_t ka, uint32_t rows_per_x,
+                 const void* wb, float* y2, uint32_t mb,
+                 md41_v41_ticket* ticket, const md41_v41_ticket* after) {
+  constexpr uint32_t kRowsA = (kWave / Format<kType>::kTasks) * (kWaves / SA);
+  constexpr uint32_t kRowsB = (kWave / Format<kType>::kTasks) * (kWaves / SB);
+  ChainState* const states = chain_states();
+  if (!states)
+    return -1;
+  /* Launch order is turn order: each launch finds its state cleared by the
+   * one two before it. */
+  std::lock_guard<std::mutex> lock(chain_mutex);
+  const auto kernel = gemv_chain_kernel<kType, SA, kSwiGLU, SB>;
+  const auto start = [&](auto&&... args) {
+    if (after)
+      (void)md41_launch_unordered(kernel, dim3(kChainBlocks),
+                                  dim3(kWave * kWaves), args...);
+    else
+      gemv_chain_kernel<kType, SA, kSwiGLU, SB>
+          <<<kChainBlocks, kWave * kWaves>>>(args...);
+  };
+  start(static_cast<const uint8_t*>(wa), static_cast<const uint8_t*>(wa_up),
+        limit, x, y1, ma, ka, rows_per_x, static_cast<const uint8_t*>(wb), y2,
+        mb, (ma + kRowsA - 1) / kRowsA, (mb + kRowsB - 1) / kRowsB,
+        states + chain_turn, states + (chain_turn + 2) % kChainStates,
+        ticket ? ticket->done : nullptr, after ? after->done : nullptr,
+        after ? after->count : 0);
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    fprintf(stderr, "ds41: gemv chain launch failed: %s\n",
+            hipGetErrorString(err));
+    return 1;
+  }
+  chain_turn = (chain_turn + 1) % kChainStates;
+  if (ticket)
+    ticket->count += (mb + kRowsB - 1) / kRowsB;
+  return 0;
+}
+
+}  // namespace
+
+extern "C" int md41_v41_gemv_chain(int type, const void* wa, const void* wa_up,
+                                   float limit, const float* x, float* y1,
+                                   uint32_t ma, uint32_t ka,
+                                   uint32_t rows_per_x, int slices_a,
+                                   const void* wb, float* y2, uint32_t mb,
+                                   int slices_b, md41_v41_ticket* ticket,
+                                   const md41_v41_ticket* after) {
+  if (!wa || !wb || ka % 256 != 0 || ma % 256 != 0 || ma == 0 || mb == 0 ||
+      slices_a != 8)
+    return -1;
+  if (rows_per_x == 0)
+    rows_per_x = ma;
+  int rc = -1;
+  if (type == 8 && !wa_up && slices_b == 8)
+    rc = launch_chain<8, 8, false, 8>(wa, nullptr, 0.0f, x, y1, ma, ka,
+                                      rows_per_x, wb, y2, mb, ticket, after);
+  else if (type == 14 && !wa_up && slices_b == 8)
+    rc = launch_chain<14, 8, false, 8>(wa, nullptr, 0.0f, x, y1, ma, ka,
+                                       rows_per_x, wb, y2, mb, ticket, after);
+  else if (type == 8 && wa_up && slices_b == 4)
+    rc = launch_chain<8, 8, true, 4>(wa, wa_up, limit, x, y1, ma, ka,
+                                     rows_per_x, wb, y2, mb, ticket, after);
+  else if (type == 14 && wa_up && slices_b == 2)
+    rc = launch_chain<14, 8, true, 2>(wa, wa_up, limit, x, y1, ma, ka,
+                                      rows_per_x, wb, y2, mb, ticket, after);
+  return rc;
+}
+
+extern "C" int md41_v41_gemv_pair(int type, const void* w1, float* y1,
+                                  uint32_t m1, const void* w2, float* y2,
+                                  uint32_t m2, const float* x, uint32_t k,
+                                  int slices, uint32_t n) {
+  if (!w2 || m2 == 0)
+    return 1;
+  return run_bridged(matrix_bytes(type, m1 + m2, k), type, w1, nullptr, 0.0f, x,
+                     y1, m1 + m2, k, 0, slices, Second{w2, y2, m1},
+                     Tokens{n, k, m1});
+}
+
+extern "C" int md41_v41_gemv_swiglu(int type, const void* gate, const void* up,
+                                    const float* x, float* y, uint32_t m,
+                                    uint32_t k, float limit, int slices,
+                                    uint32_t n, const md41_v41_ticket* after) {
+  if (!up || (after && n != 1))
+    return 1;
+  return run_bridged(2 * matrix_bytes(type, m, k), type, gate, up, limit, x, y,
+                     m, k, 0, slices, Second{nullptr, nullptr, 0},
+                     Tokens{n, k, m, after});
 }
 
 namespace {
@@ -805,7 +1080,8 @@ __global__ void __launch_bounds__(kWave* kWaves)
     task_gemv_q2s64_kernel(const uint8_t* __restrict__ w,
                            const Fp16x2* __restrict__ xh, float* __restrict__ y,
                            uint32_t m, uint32_t k, uint32_t n) {
-  __shared__ float red[kWaves / 2][kCols][kWave];
+  constexpr int kRed = kCols < 16 ? kCols : 16;
+  __shared__ float red[kWaves / 2][kRed][kWave];
   const int lane = (int)(threadIdx.x % kWave);
   const int t = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
   const uint32_t row0 = blockIdx.x * kWave;
@@ -836,34 +1112,43 @@ __global__ void __launch_bounds__(kWave* kWaves)
     Fp16x2 wh[16];
     DecodeQ2S64Half(qw, wh);
     const Fp16x2* xb = xh + (uint64_t)blk * 128 + 16 * t;
+    /* Columns past n repeat the last token (in bounds; never stored): a
+     * per-column guard cost more than the unused products. */
 #pragma unroll
     for (int c = 0; c < kCols; ++c) {
-      if (kExact || c < (int)n)
-        acc[c] =
-            __builtin_fmaf(s, DotQ2S64Half(wh, xb + (uint64_t)c * kh), acc[c]);
+      const uint32_t col = kExact || c < (int)n ? (uint32_t)c : n - 1;
+      acc[c] =
+          __builtin_fmaf(s, DotQ2S64Half(wh, xb + (uint64_t)col * kh), acc[c]);
     }
   }
+  /* Unrolled with constant accumulator indices: a runtime column loop here
+   * kept acc[] in scratch memory. */
 #pragma unroll
-  for (int off = kWaves / 2; off > 0; off >>= 1) {
-    if (t >= off && t < 2 * off)
+  for (int c0 = 0; c0 < kCols; c0 += kRed) {
+    if (!kExact && c0 >= (int)n)
+      continue;
 #pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        red[t - off][c][lane] = acc[c];
-    __syncthreads();
-    if (t < off)
+    for (int off = kWaves / 2; off > 0; off >>= 1) {
+      if (t >= off && t < 2 * off)
 #pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        acc[c] += red[t][c][lane];
-    __syncthreads();
+        for (int c = 0; c < kRed; ++c)
+          if (c0 + c < kCols)
+            red[t - off][c][lane] = acc[c0 + c];
+      __syncthreads();
+      if (t < off)
+#pragma unroll
+        for (int c = 0; c < kRed; ++c)
+          if (c0 + c < kCols)
+            acc[c0 + c] += red[t][c][lane];
+      __syncthreads();
+    }
   }
   if (t != 0 || row0 + (uint32_t)lane >= m)
     return;
 #pragma unroll
-  for (int c = 0; c < kCols; ++c) {
-    if (c >= (int)n)
-      break;
-    y[(uint64_t)c * m + row0 + (uint32_t)lane] = acc[c];
-  }
+  for (int c = 0; c < kCols; ++c)
+    if (c < (int)n)
+      y[(uint64_t)c * m + row0 + (uint32_t)lane] = acc[c];
 }
 
 /* Quantizes rank-256 FP16 Markov W2 into symmetric 4-bit codes per 32 values:
@@ -1073,6 +1358,158 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+/* Batched single pass over all vocab rows for kBatch <= 8 independent Markov
+ * queries sharing the same Q4_M256 W2 table: reads w2_qs/w2_scales ONCE per
+ * vocab row across all active sessions, staging markov_x in 8 KiB LDS. */
+template<int kBatch>
+__global__ void __launch_bounds__(256)
+    markov_q4_screen_batch_kernel(const uint32_t* __restrict__ w2_qs,
+                                  const uint16_t* __restrict__ w2_scales,
+                                  const float* __restrict__ markov_x,
+                                  const float* __restrict__ approx_logits,
+                                  uint32_t vocab,
+                                  md41_v41_markov_screen_batch desc,
+                                  unsigned char* __restrict__ scratch_array) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t b = blockIdx.x;
+  const uint32_t count = desc.count;
+  __shared__ float sx[kBatch][256];
+  __shared__ float sxsum[kBatch][32];
+  for (uint32_t q = 0; q < count; ++q)
+    sx[q][threadIdx.x] = markov_x[(uint64_t)q * 256 + threadIdx.x];
+  __syncthreads();
+  if (wave == 0) {
+    for (uint32_t q = 0; q < count; ++q) {
+      const float* xp = &sx[q][lane * 8];
+      sxsum[q][lane] = -8.0f * (((xp[0] + xp[1]) + (xp[2] + xp[3])) +
+                                ((xp[4] + xp[5]) + (xp[6] + xp[7])));
+    }
+  }
+  __syncthreads();
+  const uint32_t sub = lane >> 2;
+  float s0[kBatch], b0[kBatch], s1[kBatch], b1[kBatch];
+  int32_t i0[kBatch], i1[kBatch];
+#pragma unroll
+  for (int q = 0; q < kBatch; ++q) {
+    s0[q] = -INFINITY;
+    b0[q] = 0.0f;
+    i0[q] = -1;
+    s1[q] = -INFINITY;
+    b1[q] = 0.0f;
+    i1[q] = -1;
+  }
+  constexpr uint32_t kUnroll = 2;
+  constexpr uint32_t kChunkStride = kMarkovQ4Blocks * 8u;
+  const uint32_t r_start = b * 8u + wave;
+  for (uint32_t r0 = r_start; r0 < vocab; r0 += kChunkStride * kUnroll) {
+    uint32_t qs[kUnroll];
+    uint16_t scs[kUnroll];
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      const uint32_t r = r0 + u * kChunkStride;
+      if (r < vocab) {
+        qs[u] = w2_qs[(uint64_t)r * 32 + lane];
+        scs[u] = w2_scales[(uint64_t)r * 8 + sub];
+      } else {
+        qs[u] = 0u;
+        scs[u] = 0u;
+      }
+    }
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      const uint32_t r = r0 + u * kChunkStride;
+      if (r >= vocab)
+        continue;
+      const uint32_t qword = qs[u];
+      const float scale = HalfBits(scs[u]);
+      const uint32_t lo = qword & 0x0F0F0F0Fu;
+      const uint32_t hi = (qword >> 4) & 0x0F0F0F0Fu;
+      const float w0 = UByteD<0>(lo), w1 = UByteD<1>(lo), w2 = UByteD<2>(lo),
+                  w3 = UByteD<3>(lo);
+      const float w4 = UByteD<0>(hi), w5 = UByteD<1>(hi), w6 = UByteD<2>(hi),
+                  w7 = UByteD<3>(hi);
+      const int32_t id = (int32_t)r;
+#pragma unroll
+      for (int q = 0; q < kBatch; ++q) {
+        if ((uint32_t)q >= count)
+          break;
+        const float* xp = &sx[q][lane * 8];
+        float qdot = sxsum[q][lane];
+        qdot = __builtin_fmaf(w0, xp[0], qdot);
+        qdot = __builtin_fmaf(w1, xp[1], qdot);
+        qdot = __builtin_fmaf(w2, xp[2], qdot);
+        qdot = __builtin_fmaf(w3, xp[3], qdot);
+        qdot = __builtin_fmaf(w4, xp[4], qdot);
+        qdot = __builtin_fmaf(w5, xp[5], qdot);
+        qdot = __builtin_fmaf(w6, xp[6], qdot);
+        qdot = __builtin_fmaf(w7, xp[7], qdot);
+        float bias = scale * qdot;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+          bias += __shfl_xor(bias, off, kWave);
+        const float lg = approx_logits[(uint64_t)desc.logit_row[q] * vocab + r];
+        const float score = lg + bias;
+        if (score >= s1[q] && isfinite(score)) {
+          if (markov_better(score, id, s0[q], i0[q])) {
+            s1[q] = s0[q];
+            b1[q] = b0[q];
+            i1[q] = i0[q];
+            s0[q] = score;
+            b0[q] = bias;
+            i0[q] = id;
+          } else if (markov_better(score, id, s1[q], i1[q])) {
+            s1[q] = score;
+            b1[q] = bias;
+            i1[q] = id;
+          }
+        }
+      }
+    }
+  }
+  __shared__ float ss[8][2];
+  __shared__ float sb[8][2];
+  __shared__ int32_t si[8][2];
+  for (uint32_t q = 0; q < count; ++q) {
+    if (lane == 0) {
+      ss[wave][0] = s0[q];
+      sb[wave][0] = b0[q];
+      si[wave][0] = i0[q];
+      ss[wave][1] = s1[q];
+      sb[wave][1] = b1[q];
+      si[wave][1] = i1[q];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      auto* sc = reinterpret_cast<MarkovRerankScratch*>(
+          scratch_array + (uint64_t)q * DS41_V41_MARKOV_RERANK_SCRATCH_BYTES);
+      uint32_t head[8] = {};
+      for (uint32_t j = 0; j < kMarkovQ4PerBlock; ++j) {
+        int win = -1;
+        for (int w = 0; w < 8; ++w) {
+          if (head[w] >= 2 || si[w][head[w]] < 0)
+            continue;
+          if (win < 0 || markov_better(ss[w][head[w]], si[w][head[w]],
+                                       ss[win][head[win]], si[win][head[win]]))
+            win = w;
+        }
+        const uint32_t dst = b * kMarkovQ4PerBlock + j;
+        if (win < 0) {
+          sc->block_score[dst] = -INFINITY;
+          sc->block_bias[dst] = 0.0f;
+          sc->block_id[dst] = -1;
+        } else {
+          sc->block_score[dst] = ss[win][head[win]];
+          sc->block_bias[dst] = sb[win][head[win]];
+          sc->block_id[dst] = si[win][head[win]];
+          ++head[win];
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 /* Merges the 256 block candidates into the top-128 for exact head reranking. */
 __global__ void __launch_bounds__(256)
     markov_q4_merge_kernel(MarkovRerankScratch* sc) {
@@ -1152,12 +1589,16 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+/* The share of the target row's noise a keyed draft adds to its scores: 0.7
+ * and 1 accepted 69.1% and 68.4% of first drafts, 0.4 68.8%. */
+constexpr float kDraftNoise = 0.7f;
+
 /* Sorts the 128 exact biased scores descending and writes either greedy argmax
- * or a sampled top-8 ds41_v41_proposal + drawn token. */
+ * or a sampled top-8 md41_v41_proposal + drawn token. */
 __global__ void __launch_bounds__(kMarkovRerankTop)
-    markov_q4_finalize_kernel(MarkovRerankScratch* sc, int stochastic,
-                              const uint32_t* draw, float temperature,
-                              ds41_v41_proposal* proposal, int32_t* tokens,
+    markov_q4_finalize_kernel(MarkovRerankScratch* sc, int selection,
+                              const uint64_t* draw, float temperature,
+                              md41_v41_proposal* proposal, int32_t* tokens,
                               uint32_t token_index) {
   const uint32_t tid = threadIdx.x;
   __shared__ float sv[kMarkovRerankTop];
@@ -1183,14 +1624,69 @@ __global__ void __launch_bounds__(kMarkovRerankTop)
       __syncthreads();
     }
   }
+  if (selection == DS41_V41_SELECT_KEYED) {
+    /* The sorted scores, with the target row's noise added. */
+    __shared__ unsigned long long first, second;
+    if (tid == 0)
+      first = second = 0;
+    __syncthreads();
+    const bool valid = si[tid] >= 0 && isfinite(sv[tid]);
+    const float s =
+        valid ? sv[tid] + kDraftNoise * md41_gumbel_noise(temperature, *draw,
+                                                          (uint32_t)si[tid])
+              : -INFINITY;
+    const float e = valid ? expf((sv[tid] - sv[0]) /
+                                 (temperature > 0.0f ? temperature : 1.0f))
+                          : 0.0f;
+    const uint32_t bits = __float_as_uint(s);
+    const unsigned long long key =
+        valid ? ((unsigned long long)((bits & 0x80000000u) != 0
+                                          ? ~bits
+                                          : (bits | 0x80000000u))
+                 << 32) |
+                    (kMarkovRerankTop - tid)
+              : 0ull;
+    atomicMax(&first, key);
+    __syncthreads();
+    if (key != first)
+      atomicMax(&second, key);
+    __shared__ float mass[kMarkovRerankTop];
+    mass[tid] = e;
+    __syncthreads();
+    for (uint32_t o = kMarkovRerankTop / 2; o > 0; o >>= 1) {
+      if (tid < o)
+        mass[tid] += mass[tid + o];
+      __syncthreads();
+    }
+    if (tid != 0)
+      return;
+    const auto score = [](unsigned long long k) {
+      const uint32_t u = (uint32_t)(k >> 32);
+      return __uint_as_float((u & 0x80000000u) != 0 ? u & 0x7FFFFFFFu : ~u);
+    };
+    md41_v41_proposal q{};
+    q.size = 1;
+    q.token = first != 0
+                  ? si[kMarkovRerankTop - (uint32_t)(first & 0xFFFFFFFFu)]
+                  : -1;
+    q.ids[0] = q.token;
+    if (first != 0)
+      q.masses[0] = (uint32_t)floorf((float)(1u << 24) / mass[0]);
+    const float lead =
+        first != 0 && second != 0 ? score(first) - score(second) : 1e9f;
+    __builtin_memcpy(&q.masses[1], &lead, sizeof(lead));
+    *proposal = q;
+    tokens[token_index] = q.token;
+    return;
+  }
   if (tid != 0)
     return;
-  if (!stochastic) {
+  if (selection == DS41_V41_SELECT_ARGMAX) {
     tokens[token_index] = (si[0] >= 0 && isfinite(sv[0])) ? si[0] : -1;
     return;
   }
   constexpr uint32_t K = 8;
-  ds41_v41_proposal q{};
+  md41_v41_proposal q{};
   if (si[K - 1] < 0 || !isfinite(sv[K - 1])) {
     q.token = -1;
     *proposal = q;
@@ -1215,7 +1711,7 @@ __global__ void __launch_bounds__(kMarkovRerankTop)
     q.size = K;
     uint32_t cumulative = 0;
     q.token = si[K - 1];
-    const uint32_t d = *draw;
+    const uint32_t d = (uint32_t)*draw;
     for (uint32_t j = 0; j < K; ++j) {
       cumulative += q.masses[j];
       if (d < cumulative) {
@@ -1230,7 +1726,7 @@ __global__ void __launch_bounds__(kMarkovRerankTop)
 
 }  // namespace
 
-extern "C" int ds41_v41_quantize_q2s64(int src_type, const void* src, void* dst,
+extern "C" int md41_v41_quantize_q2s64(int src_type, const void* src, void* dst,
                                        uint32_t m, uint32_t k) {
   if (!src || !dst || m == 0 || k == 0 || k % 256 != 0)
     return 1;
@@ -1261,7 +1757,7 @@ extern "C" int ds41_v41_quantize_q2s64(int src_type, const void* src, void* dst,
   return 1;
 }
 
-extern "C" int ds41_v41_gemv_q2s64(const void* w, const float* x, float* y,
+extern "C" int md41_v41_gemv_q2s64(const void* w, const float* x, float* y,
                                    uint32_t m, uint32_t k, uint32_t n) {
   if (!w || !x || !y || m == 0 || k == 0 || k % 256 != 0 || n == 0 ||
       n > DS41_V41_Q2S64_MAX_TOKENS || (uint64_t)n * k > kQ2S64MaxXFloats)
@@ -1290,8 +1786,11 @@ extern "C" int ds41_v41_gemv_q2s64(const void* w, const float* x, float* y,
   else if (n == 10)
     task_gemv_q2s64_kernel<10, true>
         <<<blocks, kWave * kWaves>>>(wp, xh, y, m, k, n);
-  else
+  else if (n <= 16)
     task_gemv_q2s64_kernel<16, false>
+        <<<blocks, kWave * kWaves>>>(wp, xh, y, m, k, n);
+  else
+    task_gemv_q2s64_kernel<20, false>
         <<<blocks, kWave * kWaves>>>(wp, xh, y, m, k, n);
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess)
@@ -1301,7 +1800,7 @@ extern "C" int ds41_v41_gemv_q2s64(const void* w, const float* x, float* y,
   return 1;
 }
 
-extern "C" int ds41_v41_quantize_markov_q4(const uint16_t* w2_f16,
+extern "C" int md41_v41_quantize_markov_q4(const uint16_t* w2_f16,
                                            uint32_t* dst_qs,
                                            uint16_t* dst_scales,
                                            uint32_t vocab) {
@@ -1317,22 +1816,19 @@ extern "C" int ds41_v41_quantize_markov_q4(const uint16_t* w2_f16,
   return 1;
 }
 
-extern "C" int ds41_v41_markov_q4_rerank(
-    const uint32_t* w2_qs, const uint16_t* w2_scales, const float* markov_x,
-    const float* approx_logits, int exact_type, const void* exact_w,
-    const float* head_x, uint32_t vocab, uint32_t k, int stochastic,
-    const uint32_t* draw, float temperature, void* scratch,
-    ds41_v41_proposal* proposal, int32_t* tokens, uint32_t token_index) {
-  if (!w2_qs || !w2_scales || !markov_x || !approx_logits || !scratch ||
-      !tokens || vocab == 0)
+extern "C" int md41_v41_markov_q4_finish(
+    int exact_type, const void* exact_w, const float* head_x, uint32_t k,
+    int selection, const uint64_t* draw, float temperature, void* scratch,
+    md41_v41_proposal* proposal, int32_t* tokens, uint32_t token_index) {
+  if (!scratch || !tokens)
     return 1;
   if (exact_w && (!head_x || k == 0 || k % 256 != 0))
     return 1;
-  if (stochastic && (!draw || !proposal || !(temperature > 0.0f)))
+  if (selection != DS41_V41_SELECT_ARGMAX &&
+      (!draw || !proposal || !(temperature >= 0.0f) ||
+       (selection == DS41_V41_SELECT_PROPOSAL && temperature == 0.0f)))
     return 1;
   auto* sc = static_cast<MarkovRerankScratch*>(scratch);
-  markov_q4_screen_kernel<<<kMarkovQ4Blocks, 256>>>(w2_qs, w2_scales, markov_x,
-                                                    approx_logits, vocab, sc);
   markov_q4_merge_kernel<<<1, 256>>>(sc);
   if (exact_w) {
     const auto* ew = static_cast<const uint8_t*>(exact_w);
@@ -1358,11 +1854,53 @@ extern "C" int ds41_v41_markov_q4_rerank(
     }
   }
   markov_q4_finalize_kernel<<<1, kMarkovRerankTop>>>(
-      sc, stochastic, draw, temperature, proposal, tokens, token_index);
+      sc, selection, draw, temperature, proposal, tokens, token_index);
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess)
     return 0;
-  fprintf(stderr, "ds41: markov q4 rerank launch failed: %s\n",
+  fprintf(stderr, "ds41: markov q4 finish launch failed: %s\n",
           hipGetErrorString(err));
   return 1;
+}
+
+extern "C" int md41_v41_markov_q4_screen_batch(
+    const uint32_t* w2_qs, const uint16_t* w2_scales, const float* markov_x,
+    const float* approx_logits, uint32_t vocab,
+    md41_v41_markov_screen_batch desc, void* scratch_array) {
+  if (!w2_qs || !w2_scales || !markov_x || !approx_logits || !scratch_array ||
+      vocab == 0 || desc.count == 0 || desc.count > DS41_V41_MARKOV_MAX_BATCH)
+    return 1;
+  auto* sa = static_cast<unsigned char*>(scratch_array);
+  for (uint32_t q0 = 0; q0 < desc.count; q0 += 4) {
+    md41_v41_markov_screen_batch sub{};
+    sub.count = desc.count - q0 < 4 ? desc.count - q0 : 4;
+    for (uint32_t j = 0; j < sub.count; ++j)
+      sub.logit_row[j] = desc.logit_row[q0 + j];
+    markov_q4_screen_batch_kernel<4><<<kMarkovQ4Blocks, 256>>>(
+        w2_qs, w2_scales, markov_x + (uint64_t)q0 * 256, approx_logits, vocab,
+        sub, sa + (uint64_t)q0 * DS41_V41_MARKOV_RERANK_SCRATCH_BYTES);
+  }
+  const hipError_t err = hipGetLastError();
+  if (err == hipSuccess)
+    return 0;
+  fprintf(stderr, "ds41: markov q4 screen batch launch failed: %s\n",
+          hipGetErrorString(err));
+  return 1;
+}
+
+extern "C" int md41_v41_markov_q4_rerank(
+    const uint32_t* w2_qs, const uint16_t* w2_scales, const float* markov_x,
+    const float* approx_logits, int exact_type, const void* exact_w,
+    const float* head_x, uint32_t vocab, uint32_t k, int selection,
+    const uint64_t* draw, float temperature, void* scratch,
+    md41_v41_proposal* proposal, int32_t* tokens, uint32_t token_index) {
+  if (!w2_qs || !w2_scales || !markov_x || !approx_logits || !scratch ||
+      !tokens || vocab == 0)
+    return 1;
+  auto* sc = static_cast<MarkovRerankScratch*>(scratch);
+  markov_q4_screen_kernel<<<kMarkovQ4Blocks, 256>>>(w2_qs, w2_scales, markov_x,
+                                                    approx_logits, vocab, sc);
+  return md41_v41_markov_q4_finish(exact_type, exact_w, head_x, k, selection,
+                                   draw, temperature, scratch, proposal, tokens,
+                                   token_index);
 }

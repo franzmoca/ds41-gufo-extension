@@ -102,6 +102,7 @@ def copy(source: Path, target: Path) -> None:
         elif source.suffix == ".py":
             # tools/models/deepseek41flash/x.py becomes tools/ds41/x.py.
             text = text.replace("parents[2]", "parents[1]").replace(
+                "parents[3]", "parents[2]").replace(
                 "tools/models/deepseek41flash", "tools/ds41")
             target.write_text(text)
             shutil.copymode(source, target)

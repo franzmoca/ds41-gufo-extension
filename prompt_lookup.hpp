@@ -1,6 +1,7 @@
 // Copied from the Gufo fork's feat/ds41 src/core/speculative/prompt_lookup.hpp:
-// upstream's PromptLookup plus the agreement rule (`Find(..., agreed)`), which is
-// not part of the host API. Replace with <gufo/ext/prompt_lookup.hpp> if it joins.
+// upstream's PromptLookup plus the agreement rule (`Find(..., agreed)`), which
+// is not part of the host API. Replace with <gufo/ext/prompt_lookup.hpp> if it
+// joins.
 #ifndef DEEPSEEK41FLASH_PROMPT_LOOKUP_HPP_
 #define DEEPSEEK41FLASH_PROMPT_LOOKUP_HPP_
 
@@ -12,7 +13,7 @@
 #include <span>
 #include <vector>
 
-namespace gufo::models::deepseek_v41_flash::lookup {
+namespace gufo::models::deepseek41_multidrive::lookup {
 
 /// Prompt lookup: proposals copied from the session's own committed tokens.
 /// The drafter's context (committed tokens plus the cycle's chain so far)
@@ -365,6 +366,6 @@ private:
   std::size_t request_start_{kNoResume};
 };
 
-}  // namespace gufo::models::deepseek_v41_flash::lookup
+}  // namespace gufo::models::deepseek41_multidrive::lookup
 
 #endif  // DEEPSEEK41FLASH_PROMPT_LOOKUP_HPP_

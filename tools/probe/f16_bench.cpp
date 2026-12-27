@@ -1,20 +1,20 @@
-/* Routed-expert MMQ timing at the model's shapes: 384 experts of one weight
- * type (gate/up 2304 x 5120, down 5120 x 2304), 2048 tokens with six slots
- * each, per-expert tile widths as in the decoder. The expert row counts come
+/* Routed-expert FP16 matrix-core timing at the model's shapes: 384 experts of
+ * one weight type (gate/up 2304 x 5120, down 5120 x 2304), 2048 tokens with
+ * six slots each. The expert row counts come
  * from a "COUNTS <tokens> <count per expert>..." line (as recorded from a
  * prefill), or are drawn at random. Weights are random blocks, larger than
  * the caches, so the reads stay DRAM-cold.
  *
- * With --f16 the same passes run through the FP16 matrix-core kernel
- * (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S). Either path is checked against the
- * FP32-activation expert GEMV on the first slots. --tokens sets the batch
- * (2048 by default). --down-type gives the down projection its own type, as
- * the Unsloth Dynamic builds do (also IQ3_XXS 18 and Q2_K 10, FP16 only).
+ * Gate/up types: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, MXFP4. The
+ * output is checked against the FP32-activation expert GEMV on the first
+ * slots. --tokens sets the batch (2048 by default). --down-type gives the down
+ * projection its own type, as the Unsloth Dynamic builds do (also IQ3_S 21
+ * and Q2_K 10).
  *
- *   ds41_mmq_bench [--type 19|29|16|17|22] [--counts FILE] [--line N] [--reps
- * N]
- *                  [--f16 1] [--tokens N] [--down-type 18|10|...]
- *   ds41_mmq_bench --type 13|14|8 --dense M,K[,GROUPS] [--tokens N] [--reps N]
+ *   md41_f16_bench [--type 19|29|16|17|22|18|39] [--counts FILE] [--line N]
+ *                  [--reps N] [--tokens N] [--down-type 18|10|...]
+ *                  [--tile-slots 64|128]
+ *   md41_f16_bench --type 13|14|8 --dense M,K[,GROUPS] [--tokens N] [--reps N]
  *                  [--x-half 1]
  *
  * --x-half 1 gives the FP16 kernel FP16 activations (as most model calls
@@ -35,7 +35,6 @@
 #include <vector>
 
 #include "ds41_v41.h"
-#include "ds41_mmq.h"
 
 namespace {
 
@@ -55,6 +54,10 @@ int BlockBytes(int type) {
       return 82;
     case 18:
       return 98;
+    case 21:
+      return 110;
+    case 39:
+      return 136;
     case 10:
       return 84;
     default:
@@ -66,6 +69,8 @@ int BlockBytes(int type) {
  * repeated over the allocation. */
 void* RandomWeights(int type, std::size_t bytes, std::mt19937& rng) {
   const int block = BlockBytes(type);
+  if (block == 0)
+    return nullptr;
   std::vector<uint8_t> pattern((64u << 20) / block * block);
   for (auto& b : pattern)
     b = static_cast<uint8_t>(rng());
@@ -82,6 +87,9 @@ void* RandomWeights(int type, std::size_t bytes, std::mt19937& rng) {
     } else if (type == 10) {
       std::memcpy(&pattern[at + 80], &d, 2);  // Q2_K d and dmin
       std::memcpy(&pattern[at + 82], &d, 2);
+    } else if (type == 39) {
+      for (int i = 0; i < 8; ++i)  // the eight blocks' exponents: 2^-10 .. 2^-3
+        pattern[at + 17 * i] = static_cast<uint8_t>(118 + (rng() & 7));
     } else {
       std::memcpy(&pattern[at], &d, 2);
     }
@@ -156,54 +164,48 @@ int DenseBench(int type, int m, int k, int groups, int reps, int kTokens,
   void* dx16 = nullptr;
   if (x_half)
     (void)(hipMalloc(&dx16, x.size() * 2) ||
-           ds41_v41_to_half(static_cast<float*>(dx),
+           md41_v41_to_half(static_cast<float*>(dx),
                             static_cast<uint16_t*>(dx16), x.size()));
   hipEvent_t e0, e1;
   (void)hipEventCreate(&e0);
   (void)hipEventCreate(&e1);
-  for (int path = 0; path < 2; ++path) {
-    std::vector<float> ms;
-    for (int r = 0; r < reps + 1; ++r) {
-      (void)hipEventRecord(e0, 0);
-      int rc;
-      if (path == 1)
-        rc = ds41_v41_dense_f16(type, dw, x_half ? dx16 : dx,
-                                static_cast<float*>(out), m, kTokens, k, groups,
-                                x_half ? DS41_V41_DENSE_X_HALF : 0);
-      else if (groups > 1)
-        rc = ds41_mmq_dense_grouped_typed(type, dw, static_cast<float*>(dx),
-                                          static_cast<float*>(out), m, kTokens,
-                                          k, groups, 0);
-      else
-        rc = ds41_mmq_dense_typed(type, dw, static_cast<float*>(dx),
-                                  static_cast<float*>(out), m, kTokens, k, 0);
-      (void)hipEventRecord(e1, 0);
-      (void)hipEventSynchronize(e1);
-      if (rc) {
-        std::printf("%s: launch failed\n", path ? "f16" : "mmq");
-        break;
-      }
-      float t = 0.0f;
-      (void)hipEventElapsedTime(&t, e0, e1);
-      if (r > 0)
-        ms.push_back(t);
+  std::vector<float> ms;
+  for (int r = 0; r < reps + 1; ++r) {
+    (void)hipEventRecord(e0, 0);
+    const int rc = md41_v41_dense_f16(
+        type, dw, x_half ? dx16 : dx, static_cast<float*>(out), m, kTokens, k,
+        groups, x_half ? DS41_V41_DENSE_X_HALF : 0);
+    (void)hipEventRecord(e1, 0);
+    (void)hipEventSynchronize(e1);
+    if (rc) {
+      std::printf("f16: launch failed\n");
+      return 1;
     }
-    if (ms.empty())
-      continue;
-    std::sort(ms.begin(), ms.end());
-    const float t = ms[ms.size() / 2];
-    std::printf("dense type %d m %d k %d groups %d %s: %.3f ms (%.1f TOPS)\n",
-                type, m, k, groups, path ? "f16" : "mmq", t,
-                2.0 * kTokens * m * k * groups / t / 1e9);
+    float t = 0.0f;
+    (void)hipEventElapsedTime(&t, e0, e1);
+    if (r > 0)
+      ms.push_back(t);
   }
-  ds41_mmq_cleanup();
+  std::sort(ms.begin(), ms.end());
+  const float t = ms[ms.size() / 2];
+  std::printf("dense type %d m %d k %d groups %d f16: %.3f ms (%.1f TOPS)\n",
+              type, m, k, groups, t, 2.0 * kTokens * m * k * groups / t / 1e9);
+  {
+    std::vector<uint8_t> h(static_cast<std::size_t>(kTokens) * groups * m * 4);
+    (void)hipMemcpy(h.data(), out, h.size(), hipMemcpyDeviceToHost);
+    uint64_t f = 1469598103934665603ull;
+    for (uint8_t c : h)
+      f = (f ^ c) * 1099511628211ull;
+    std::printf("hash dense %016llx\n", (unsigned long long)f);
+  }
   return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  int type = 19, line = 0, reps = 5, f16 = 0, down_type = 0;
+  int type = 19, line = 0, reps = 5, down_type = 0;
+  uint32_t tile_arg = 0;
   int dense_m = 0, dense_k = 0, dense_groups = 1, dense_tokens = 2048;
   bool x_half = false;
   const char* counts_path = nullptr;
@@ -214,10 +216,10 @@ int main(int argc, char** argv) {
       counts_path = argv[i + 1];
     else if (!std::strcmp(argv[i], "--line"))
       line = std::atoi(argv[i + 1]);
+    else if (!std::strcmp(argv[i], "--tile-slots"))
+      tile_arg = static_cast<uint32_t>(std::atoi(argv[i + 1]));
     else if (!std::strcmp(argv[i], "--reps"))
       reps = std::atoi(argv[i + 1]);
-    else if (!std::strcmp(argv[i], "--f16"))
-      f16 = std::atoi(argv[i + 1]);
     else if (!std::strcmp(argv[i], "--x-half"))
       x_half = std::atoi(argv[i + 1]) != 0;
     else if (!std::strcmp(argv[i], "--tokens"))
@@ -279,7 +281,7 @@ int main(int argc, char** argv) {
         continue;
       std::swap(ids[s], ids[o]);
     }
-  unsigned int most = *std::max_element(counts.begin(), counts.end());
+  const unsigned int most = *std::max_element(counts.begin(), counts.end());
 
   uint16_t *x16 = nullptr, *mid16 = nullptr;
   (void)hipMalloc(&x16, static_cast<std::size_t>(tokens) * kDim * 2);
@@ -296,20 +298,15 @@ int main(int argc, char** argv) {
       w(static_cast<std::size_t>(tokens) * kUsed, 0.25f);
   for (auto& v : x)
     v = normal(rng);
-  float *dx = nullptr, *dw = nullptr, *g = nullptr, *mid = nullptr,
-        *out = nullptr;
+  float *dx = nullptr, *dw = nullptr, *mid = nullptr, *out = nullptr;
   int32_t* dids = nullptr;
-  uint8_t* dclass = nullptr;
   const std::size_t rows = ids.size();
   (void)hipMalloc(&dx, x.size() * sizeof(float));
   (void)hipMalloc(&dw, w.size() * sizeof(float));
   (void)hipMalloc(&dids, rows * sizeof(int32_t));
-  (void)hipMalloc(&dclass, kExperts);
-  (void)hipMalloc(&g, rows * kFf * sizeof(float));
   (void)hipMalloc(&mid, rows * kFf * sizeof(float));
   (void)hipMalloc(&out, rows * kDim * sizeof(float));
-  if (!gate || !up || !down || !dx || !dw || !dids || !dclass || !g || !mid ||
-      !out) {
+  if (!gate || !up || !down || !dx || !dw || !dids || !mid || !out) {
     std::fprintf(stderr, "allocation failed\n");
     return 1;
   }
@@ -319,17 +316,16 @@ int main(int argc, char** argv) {
                   hipMemcpyHostToDevice);
   (void)hipMemcpy(dids, ids.data(), rows * sizeof(int32_t),
                   hipMemcpyHostToDevice);
-  uint8_t classes[kExperts];
-  int widths[3], class_rows[3];
-  const int n_classes = ds41_mmq_routed_classes_for_counts(
-      counts.data(), kExperts, classes, widths, class_rows);
-  (void)hipMemcpy(dclass, classes, kExperts, hipMemcpyHostToDevice);
 
   std::vector<int32_t> plan_rows(rows), bounds(kExperts + 1),
       tiles(rows / 64 + kExperts);
-  const uint32_t n_tiles =
-      ds41_v41_routed_plan(ids.data(), static_cast<uint32_t>(rows), kExperts,
-                           plan_rows.data(), bounds.data(), tiles.data());
+  const uint32_t tile_slots =
+      tile_arg
+          ? tile_arg
+          : md41_v41_routed_tile_slots(static_cast<uint32_t>(rows), kExperts);
+  const uint32_t n_tiles = md41_v41_routed_plan(
+      ids.data(), static_cast<uint32_t>(rows), kExperts, plan_rows.data(),
+      bounds.data(), tiles.data(), tile_slots);
   int32_t *drows = nullptr, *dbounds = nullptr, *dtiles = nullptr;
   (void)hipMalloc(&drows, rows * sizeof(int32_t));
   (void)hipMalloc(&dbounds, bounds.size() * sizeof(int32_t));
@@ -347,28 +343,15 @@ int main(int argc, char** argv) {
   (void)hipEventCreate(&e2);
   std::vector<float> gu_ms, down_ms;
   for (int r = 0; r < reps + 1; ++r) {
-    ds41_mmq_set_routed_max_expert_rows(static_cast<int>(most));
-    ds41_mmq_set_routed_tile_cols(
-        ds41_mmq_routed_tile_cols_for_counts(counts.data(), kExperts));
-    ds41_mmq_set_routed_classes(dclass, n_classes, widths, class_rows);
     (void)hipEventRecord(e0, 0);
-    int rc = 0;
-    if (f16)
-      rc = ds41_v41_to_half(dx, x16, static_cast<uint64_t>(tokens) * kDim) |
-           ds41_v41_routed_f16(type, gate, up, expert_bytes, x16, kUsed, drows,
-                               dbounds, dtiles, n_tiles, dw, 10.0f, mid16, 1,
-                               kFf, kDim);
-    else
-      rc = ds41_mmq_moe_swiglu_typed(type, gate, up, dx, dids, dw, g, mid, kFf,
-                                     kDim, tokens, kExperts, kUsed, 10.0f, 0);
+    int rc = md41_v41_to_half(dx, x16, static_cast<uint64_t>(tokens) * kDim) |
+             md41_v41_routed_f16(type, gate, up, expert_bytes, x16, kUsed,
+                                 drows, dbounds, dtiles, n_tiles, tile_slots,
+                                 dw, 10.0f, mid16, 1, kFf, kDim);
     (void)hipEventRecord(e1, 0);
-    if (f16)
-      rc |= ds41_v41_routed_f16(down_type, down, nullptr, down_bytes, mid16, 1,
-                                drows, dbounds, dtiles, n_tiles, nullptr, 0.0f,
-                                out, 0, kDim, kFf);
-    else
-      rc |= ds41_mmq_moe_typed(down_type, down, mid, dids, out, kDim, kFf,
-                               static_cast<int>(rows), kExperts, 1, 0);
+    rc |= md41_v41_routed_f16(down_type, down, nullptr, down_bytes, mid16, 1,
+                              drows, dbounds, dtiles, n_tiles, tile_slots,
+                              nullptr, 0.0f, out, 0, kDim, kFf);
     (void)hipEventRecord(e2, 0);
     (void)hipEventSynchronize(e2);
     if (rc) {
@@ -383,18 +366,29 @@ int main(int argc, char** argv) {
       down_ms.push_back(b);
     }
   }
-  ds41_mmq_set_routed_classes(nullptr, 0, nullptr, nullptr);
-  ds41_mmq_set_routed_tile_cols(0);
-  ds41_mmq_set_routed_max_expert_rows(0);
   std::sort(gu_ms.begin(), gu_ms.end());
   std::sort(down_ms.begin(), down_ms.end());
   const double flops = 2.0 * rows * kFf * kDim;
   const float gu = gu_ms[gu_ms.size() / 2], dn = down_ms[down_ms.size() / 2];
   std::printf(
-      "type %d/%d tokens %d rows %zu max %u classes %d/%d/%d: gate+up %.2f ms "
-      "(%.1f TOPS) down %.2f ms (%.1f TOPS)\n",
-      type, down_type, tokens, rows, most, class_rows[0], class_rows[1],
-      class_rows[2], gu, 2 * flops / gu / 1e9, dn, flops / dn / 1e9);
+      "type %d/%d tokens %d rows %zu max %u: gate+up %.2f ms (%.1f TOPS) "
+      "down %.2f ms (%.1f TOPS)\n",
+      type, down_type, tokens, rows, most, gu, 2 * flops / gu / 1e9, dn,
+      flops / dn / 1e9);
+  {
+    /* Output bytes, for comparing kernel builds. */
+    std::vector<uint8_t> hm16(rows * kFf * 2), hout(rows * kDim * 4);
+    (void)hipMemcpy(hm16.data(), mid16, hm16.size(), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(hout.data(), out, hout.size(), hipMemcpyDeviceToHost);
+    const auto fnv = [](const std::vector<uint8_t>& v) {
+      uint64_t h = 1469598103934665603ull;
+      for (uint8_t c : v)
+        h = (h ^ c) * 1099511628211ull;
+      return h;
+    };
+    std::printf("hash mid %016llx down %016llx\n",
+                (unsigned long long)fnv(hm16), (unsigned long long)fnv(hout));
+  }
   {
     /* Reference on the first slots: FP32-activation GEMV of each slot. */
     constexpr uint32_t kCheck = 384;
@@ -403,7 +397,7 @@ int main(int argc, char** argv) {
       std::memcpy(&xr[static_cast<std::size_t>(s) * kDim],
                   &x[static_cast<std::size_t>(s / kUsed) * kDim],
                   kDim * sizeof(float));
-    if (f16) {
+    {
       std::vector<_Float16> h(rows * kFf);
       std::vector<float> f(rows * kFf);
       (void)hipMemcpy(h.data(), mid16, h.size() * 2, hipMemcpyDeviceToHost);
@@ -418,11 +412,11 @@ int main(int argc, char** argv) {
     (void)hipMalloc(&rd, kCheck * kDim * sizeof(float));
     (void)hipMemcpy(dxr, xr.data(), xr.size() * sizeof(float),
                     hipMemcpyHostToDevice);
-    int rc = ds41_v41_gemv_experts(type, gate, expert_bytes, dids, kCheck, dxr,
+    int rc = md41_v41_gemv_experts(type, gate, expert_bytes, dids, kCheck, dxr,
                                    kDim, 1, rg, kFf, kDim);
-    rc |= ds41_v41_gemv_experts(type, up, expert_bytes, dids, kCheck, dxr, kDim,
+    rc |= md41_v41_gemv_experts(type, up, expert_bytes, dids, kCheck, dxr, kDim,
                                 1, ru, kFf, kDim);
-    rc |= ds41_v41_gemv_experts(down_type, down, down_bytes, dids, kCheck, mid,
+    rc |= md41_v41_gemv_experts(down_type, down, down_bytes, dids, kCheck, mid,
                                 kFf, 1, rd, kDim, kFf);
     std::vector<float> hg(kCheck * kFf), hu(kCheck * kFf), hd(kCheck * kDim),
         hm(kCheck * kFf), ho(kCheck * kDim);
@@ -449,6 +443,5 @@ int main(int argc, char** argv) {
         kCheck, em, mm, em / mm, ed, md, ed / md,
         rc ? " (reference failed)" : "");
   }
-  ds41_mmq_cleanup();
   return 0;
 }

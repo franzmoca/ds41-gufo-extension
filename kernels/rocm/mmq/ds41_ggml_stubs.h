@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // ds41_ggml_stubs.h - minimal ggml-API stubs for ds4's vendored mmq kernels.
 //
-// The mmq.hip.hpp / mma.hip.hpp / vecdotq.hip.hpp / quantize.hip.hpp / mmid.hip.hpp / common.hip.hpp
+// The vecdotq.hip.hpp / mmvq.hip.hpp / quantize.hip.hpp / common.hip.hpp
 // files in this directory are vendored verbatim from llama.cpp's ggml-cuda
 // backend (MIT, copyright 2023-2026 The ggml authors). They transitively
 // #include "ggml.h", "ggml-impl.h", "ggml-hip.h" - in ds4 those names
@@ -10,10 +10,10 @@
 //
 // This file declares the minimum surface of the ggml API that the vendored
 // CUDA code references, EXCLUDING what's already provided by common.hip.hpp
-// itself (compute-capability constants, MMA flags, ds41_ggml_hip_device_info,
-// ds41_ggml_hip_pool, ds41_ggml_hip_pool_alloc, ds41_ggml_hip_context, the
-// DS41_HIP_CHECK / DS41_HIPBLAS_CHECK macros, ds41_ggml_hip_get_device, ds41_ggml_hip_set_device,
-// ds41_ggml_hip_info). Those names live in common.hip.hpp and we let it own them.
+// itself (compute-capability constants, MMA flags, md41_ggml_hip_device_info,
+// md41_ggml_hip_pool, md41_ggml_hip_pool_alloc, md41_ggml_hip_context, the
+// DS41_HIP_CHECK / DS41_HIPBLAS_CHECK macros, md41_ggml_hip_get_device, md41_ggml_hip_set_device,
+// md41_ggml_hip_info). Those names live in common.hip.hpp and we let it own them.
 //
 // Things this header DOES provide:
 //   * GGML_ASSERT / GGML_ABORT / GGML_UNUSED / GGML_UNUSED_VARS / GGML_PAD
@@ -23,7 +23,7 @@
 //     Flash but the switch in mmq.cu's downstream replacement must compile)
 //   * enum ggml_glu_op (just for the unused mm_fusion_args fields)
 //   * struct ggml_tensor (complete enough for common.hip.hpp's
-//     ds41_ggml_hip_concurrent_event::is_valid() to compile - we never call it)
+//     md41_ggml_hip_concurrent_event::is_valid() to compile - we never call it)
 //   * int64_t ggml_nbytes(const ggml_tensor *) (stub - never called)
 //   * inline ggml_type_size() / ggml_blck_size() lookups
 //
@@ -179,7 +179,7 @@ enum ggml_glu_op {
 
 // ----------------------------------------------------------------------------
 // ggml_tensor: complete enough for common.hip.hpp's
-// ds41_ggml_hip_concurrent_event::is_valid() to compile cleanly. We NEVER
+// md41_ggml_hip_concurrent_event::is_valid() to compile cleanly. We NEVER
 // instantiate or dereference one of these - the concurrent path is
 // disabled.
 //

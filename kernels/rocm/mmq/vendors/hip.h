@@ -126,7 +126,7 @@ static __device__ __forceinline__ int __vsubss4(const int a, const int b) {
 // high bit of a and clearing it in b keeps every byte difference from
 // borrowing into its neighbour; the XOR then restores the true high bit.
 // (Gufo #1295; the saturating __vsubss4 it replaces gives the same bytes for
-// every caller here, ds41_mmq_check_sign_helpers.)
+// every caller here, md41_mmq_check_sign_helpers.)
 static __device__ __forceinline__ int __vsub4(const int a, const int b) {
     const unsigned int a_high = (unsigned int) a | 0x80808080u;
     const unsigned int b_low  = (unsigned int) b & 0x7f7f7f7fu;

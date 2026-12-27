@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <gufo/ext/snapshot_copy.hpp>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -11,10 +12,9 @@
 #include <type_traits>
 #include <utility>
 
-#include <gufo/ext/snapshot_copy.hpp>
 #include "runtime/model_data_internal.h"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 namespace {
 using cache::Rows;
 using cache::TransferResult;
@@ -34,7 +34,7 @@ struct Metadata {
   std::uint32_t position{};
   // PromptLookup::State, which the tokens cannot rebuild.
   std::uint32_t lookup_resume{}, lookup_request_start{};
-  // The first position of the decoder-layer rows (ds41_session_decoder_from).
+  // The first position of the decoder-layer rows (md41_session_decoder_from).
   std::uint32_t decoder_from{};
 };
 static_assert(std::is_trivially_copyable_v<Metadata>);
@@ -69,7 +69,7 @@ std::vector<ContinuationComponent> LayoutComponents(bool speculative,
   // component each: cache bookkeeping scales with the component count.
   std::size_t pool_bytes = 0;
   for (std::uint32_t l = 0; l < DS41_N_LAYER; ++l) {
-    const auto ratio = ds41_layer_layout_state_ratio(l);
+    const auto ratio = md41_layer_layout_state_ratio(l);
     if (!ratio)
       continue;
     for (std::size_t i = 0; i < kRowParts.size(); ++i)
@@ -95,7 +95,7 @@ std::vector<ContinuationComponent> LayoutComponents(bool speculative,
   if (speculative)
     add(ContinuationPart::kDrafter, 0,
         {.kind = cache::ComponentKind::kPrivateState,
-         .state_bytes = sizeof(DrafterRange) + ds41_dspark_ring_bytes()});
+         .state_bytes = sizeof(DrafterRange) + md41_dspark_ring_bytes()});
   return components;
 }
 // Rows a component holds at `context` tokens (its allocation).
@@ -121,22 +121,23 @@ public:
   State(ContinuationAdapter& adapter, cache::MutationGuard& guard,
         std::unique_ptr<Session> session)
       : adapter(adapter), guard(guard), session(std::move(session)) {
-    ds41_session_set_write_hook(Native(), &State::OnWrite, this);
+    md41_session_set_write_hook(Native(), &State::OnWrite, this);
   }
   ~State() override {
     for (const auto& job : jobs)
       (void)job->Wait();
     BeforeRelease();
-    ds41_session_set_write_hook(Native(), nullptr, nullptr);
+    md41_session_set_write_hook(Native(), nullptr, nullptr);
   }
-  [[nodiscard]] ds41_session* Native() const { return session->session_; }
+  [[nodiscard]] md41_session* Native() const { return session->session_; }
   [[nodiscard]] Rows Tokens() const {
-    return static_cast<Rows>(ds41_session_pos(Native()));
+    return capture ? capture->tokens
+                   : static_cast<Rows>(md41_session_pos(Native()));
   }
   // An empty session is a valid cold slot; guards read through `guarding`.
   bool IsValid() const noexcept override {
     return !restoring && !failed &&
-           (guarding || Tokens() == 0 || ds41_session_valid(Native()));
+           (guarding || Tokens() == 0 || md41_session_valid(Native()));
   }
   void RequireIdle() const {
     if (!IsValid() || pending)
@@ -229,6 +230,14 @@ public:
   std::vector<Coverage> coverage;
   Metadata metadata{};
   DrafterRange drafter{};
+  // The in-pass capture exposed as this slot's state (ConsumeInPassCaptures):
+  // its tokens and its index among the decoder's captures.
+  struct InPass {
+    Rows tokens;
+    std::uint32_t index;
+  };
+  std::optional<InPass> capture;
+  std::vector<Rows> captures;
 };
 
 ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
@@ -335,7 +344,12 @@ std::size_t ContinuationAdapter::FullContextBackingBytes(std::uint32_t context,
   return kBackingReserve + (plan + 8) / 9 * 10;
 }
 cache::Capabilities ContinuationAdapter::GetCapabilities() const {
-  return {.continuation = true, .persistent_encoding = true};
+  // A TP2 pair cannot capture inside its wide passes, so a grid capture
+  // there splits the pass and repeats its routed expert reads: grid
+  // captures keep to pass ends and halves.
+  return {.continuation = true,
+          .persistent_encoding = true,
+          .grid_on_pass_ends = model_->TpCommunicator() != nullptr};
 }
 std::span<const cache::ComponentDescriptor> ContinuationAdapter::Components()
     const {
@@ -367,11 +381,13 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   const auto& state = As(slot);
   if (!state.IsValid() || first > end || end > context_)
     throw std::invalid_argument("invalid DeepSeek V4.1 prefill plan");
-  // Session::Sync evaluates in decoder batches from the frontier. A long
-  // prompt may run in wide ones, which the runner decides only when it runs;
-  // their ends are every second default boundary, so this plan holds both.
-  const Rows batch = std::max<Rows>(
-      ds41_decoder_batch_capacity(ds41_session_decoder(state.Native())), 1);
+  // Session::Sync evaluates in decoder batches from the frontier, or in wide
+  // ones for a long streamed prompt (WidePrefill); this plan assumes the
+  // runner maps them.
+  const Rows batch =
+      std::max<Rows>(md41_decoder_prefill_width(
+                         md41_session_decoder(state.Native()), end - first),
+                     1);
   std::vector<Rows> result;
   while (first < end) {
     first += std::min(end - first, batch);
@@ -379,12 +395,79 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   }
   return result;
 }
+bool ContinuationAdapter::CapturesInPass(const cache::Slot& slot, Rows boundary,
+                                         Rows prompt) const {
+  const auto& state = As(slot);
+  // An even boundary closes every compressor group (ratios 1 and 2), and
+  // one a replay before the prompt's end holds no decoder-layer rows.
+  return state.IsValid() &&
+         md41_decoder_in_pass_captures(md41_session_decoder(state.Native())) &&
+         boundary > 0 && boundary % 2 == 0 &&
+         boundary + DS41_DECODER_REPLAY_ROWS <= prompt;
+}
+Rows ContinuationAdapter::OptionalCaptureBoundary(const cache::Slot& slot,
+                                                  Rows position,
+                                                  Rows prompt) const {
+  // Each pass decodes, and when streamed reads, every expert its rows route
+  // to, so a pass split at a capture repeats that read.
+  const auto& state = As(slot);
+  if (!state.IsValid() ||
+      !md41_decoder_in_pass_captures(md41_session_decoder(state.Native())))
+    return position;
+  if (prompt < DS41_DECODER_REPLAY_ROWS)
+    return 0;
+  return std::min<Rows>(position, prompt - DS41_DECODER_REPLAY_ROWS) / 2 * 2;
+}
+std::vector<cache::ComponentPosition>
+ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
+                                                Rows boundary) const {
+  const auto& state = As(slot);
+  if (!state.IsValid() || boundary <= state.Tokens() || boundary >= context_)
+    throw std::invalid_argument("unsupported DeepSeek V4.1 in-pass boundary");
+  return PositionsAt(boundary);
+}
+void ContinuationAdapter::SetInPassCaptures(cache::Slot& slot,
+                                            std::span<const Rows> boundaries) {
+  auto& state = As(slot);
+  const std::vector<std::uint32_t> positions(boundaries.begin(),
+                                             boundaries.end());
+  if (md41_decoder_set_captures(md41_session_decoder(state.Native()),
+                                positions.data(),
+                                static_cast<std::uint32_t>(positions.size())))
+    throw std::runtime_error("DeepSeek V4.1 in-pass captures are unavailable");
+  state.captures.assign(boundaries.begin(), boundaries.end());
+}
+void ContinuationAdapter::ConsumeInPassCaptures(
+    cache::Slot& slot, const std::function<void(std::size_t)>& consume) {
+  auto& state = As(slot);
+  auto* decoder = md41_session_decoder(state.Native());
+  struct Drop {
+    State& state;
+    md41_decoder* decoder;
+    ~Drop() {
+      state.capture.reset();
+      state.captures.clear();
+      (void)md41_decoder_set_captures(decoder, nullptr, 0);
+    }
+  } drop{state, decoder};
+  for (std::uint32_t i = 0; i < state.captures.size(); ++i) {
+    // An interrupted evaluation leaves the boundaries beyond it unkept.
+    if (!state.IsValid() || state.captures[i] > state.Tokens() ||
+        !md41_decoder_capture_window(decoder, i, 0))
+      break;
+    if (!consume)
+      break;
+    state.capture = State::InPass{state.captures[i], i};
+    consume(i);
+    state.capture.reset();
+  }
+}
 void* ContinuationAdapter::RowData(State& state,
                                    const ContinuationComponent& c) const {
   if (c.part != ContinuationPart::kRows)
     throw std::invalid_argument("component has no device rows");
   std::uint64_t bytes = 0;
-  void* data = ds41_decoder_state_part(ds41_session_decoder(state.Native()),
+  void* data = md41_decoder_state_part(md41_session_decoder(state.Native()),
                                        c.layer, c.state, &bytes);
   if (!data || bytes != c.descriptor.row_bytes)
     throw std::logic_error("DeepSeek V4.1 decoder rows differ from layout");
@@ -392,14 +475,14 @@ void* ContinuationAdapter::RowData(State& state,
 }
 std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
     State& state, const ContinuationComponent& c) const {
-  auto* decoder = ds41_session_decoder(state.Native());
+  auto* decoder = md41_session_decoder(state.Native());
   const auto total = c.descriptor.state_bytes;
   std::vector<Piece> pieces;
   std::size_t offset = 0;
   // Appends the layer's part at the next offset.
   const auto part = [&](std::uint32_t layer, int which) {
     std::uint64_t bytes = 0;
-    void* data = ds41_decoder_state_part(decoder, layer, which, &bytes);
+    void* data = md41_decoder_state_part(decoder, layer, which, &bytes);
     if (!data)
       throw std::logic_error("DeepSeek V4.1 decoder lacks a private part");
     pieces.push_back({data, offset, bytes});
@@ -407,26 +490,39 @@ std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
   };
   switch (c.part) {
     case ContinuationPart::kWindow:
-      for (std::uint32_t l = 0; l < DS41_N_LAYER; ++l)
-        part(l, DS41_STATE_WINDOW);
+      for (std::uint32_t l = 0; l < DS41_N_LAYER; ++l) {
+        // An in-pass capture has the encoder layers' rings aside; the state
+        // there holds no decoder-layer rows, whatever their rings contain.
+        void* kept = state.capture ? md41_decoder_capture_window(
+                                         decoder, state.capture->index, l)
+                                   : nullptr;
+        if (!kept) {
+          part(l, DS41_STATE_WINDOW);
+          continue;
+        }
+        const auto bytes =
+            std::size_t{DS41_N_SWA} * DS41_N_HEAD_DIM * sizeof(float);
+        pieces.push_back({kept, offset, bytes});
+        offset += bytes;
+      }
       break;
     case ContinuationPart::kPool:
       for (std::uint32_t l = 0; l < DS41_N_LAYER; ++l) {
-        if (!ds41_layer_state_ratio(l))
+        if (!md41_layer_state_ratio(l))
           continue;
         part(l, DS41_STATE_POOL_KV);
         part(l, DS41_STATE_POOL_SCORE);
       }
       break;
     case ContinuationPart::kLogits:
-      pieces.push_back({ds41_session_logits(state.Native()), 0, total, true});
+      pieces.push_back({md41_session_logits(state.Native()), 0, total, true});
       break;
     case ContinuationPart::kMetadata:
       pieces.push_back({&state.metadata, 0, total, true});
       break;
     case ContinuationPart::kDrafter: {
       std::uint64_t bytes = 0;
-      void* ring = ds41_session_dspark_ring(state.Native(), &bytes);
+      void* ring = md41_session_dspark_ring(state.Native(), &bytes);
       if (!ring)
         throw std::logic_error("DeepSeek V4.1 session lacks a drafter");
       pieces.push_back({&state.drafter, 0, sizeof(DrafterRange), true});
@@ -497,7 +593,7 @@ void ContinuationAdapter::BeginRestore(
   // Guard every replaced range while the old rows are still readable.
   state.GuardAll();
   state.restore_tokens =
-      ds41_session_begin_restore(state.Native(), static_cast<std::uint32_t>(n));
+      md41_session_begin_restore(state.Native(), static_cast<std::uint32_t>(n));
   if (!state.restore_tokens)
     throw std::runtime_error("DeepSeek V4.1 session cannot begin a restore");
   state.expected = std::move(ordered);
@@ -523,7 +619,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
   if (!bytes.empty())
     source = c.part == ContinuationPart::kTokens
                  ? reinterpret_cast<const std::byte*>(
-                       ds41_session_tokens(state.Native()))
+                       md41_session_tokens(state.Native()))
                  : static_cast<const std::byte*>(RowData(state, c));
   if (source)
     source += first * row;
@@ -611,18 +707,25 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
   if (c.descriptor.kind != cache::ComponentKind::kPrivateState ||
       offset > total || bytes.size() > total - offset)
     throw std::invalid_argument("invalid DeepSeek V4.1 private piece");
-  Metadata metadata{.position = static_cast<std::uint32_t>(state.Tokens()),
-                    .decoder_from = ds41_session_decoder_from(state.Native())};
-  ds41_session_lookup_state(state.Native(), &metadata.lookup_resume,
+  // A pass ending at an in-pass capture leaves no decoder-layer rows and an
+  // empty drafter ring there.
+  const auto tokens = static_cast<std::uint32_t>(state.Tokens());
+  Metadata metadata{
+      .position = tokens,
+      .decoder_from =
+          state.capture ? tokens : md41_session_decoder_from(state.Native())};
+  md41_session_lookup_state(state.Native(), &metadata.lookup_resume,
                             &metadata.lookup_request_start);
   DrafterRange drafter;
   auto pieces = PrivateRegion(state, c);
   if (c.part == ContinuationPart::kMetadata)
     pieces = {{&metadata, 0, total, true}};
   if (c.part == ContinuationPart::kDrafter) {
-    if (ds41_session_dspark_range(state.Native(), &drafter.start,
+    if (md41_session_dspark_range(state.Native(), &drafter.start,
                                   &drafter.end) != 0)
       throw std::logic_error("DeepSeek V4.1 session lacks a drafter");
+    if (state.capture)
+      drafter = {tokens, tokens};
     pieces.front().pointer = &drafter;
   }
   return Transfer(
@@ -720,15 +823,15 @@ bool ContinuationAdapter::Validate(
   const auto n = state.expected.front().valid_rows;
   if (state.metadata.version != Metadata{}.version ||
       state.metadata.position != n ||
-      ds41_session_finish_restore(state.Native(),
+      md41_session_finish_restore(state.Native(),
                                   state.metadata.decoder_from) != 0 ||
-      ds41_session_set_lookup_state(state.Native(),
+      md41_session_set_lookup_state(state.Native(),
                                     state.metadata.lookup_resume,
                                     state.metadata.lookup_request_start) != 0)
     return refuse();
   // The restored drafter rings continue the session's position.
   if (speculative_ &&
-      ds41_session_dspark_set_range(state.Native(), state.drafter.start,
+      md41_session_dspark_set_range(state.Native(), state.drafter.start,
                                     state.drafter.end) != 0)
     return refuse();
   state.restoring = false;
@@ -744,8 +847,8 @@ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
       return false;
     resetting = &state;
     state.BeforeRelease();
-    ds41_session_invalidate(state.Native());
-    if (ds41_decoder_reset(ds41_session_decoder(state.Native())) != 0)
+    md41_session_invalidate(state.Native());
+    if (md41_decoder_reset(md41_session_decoder(state.Native())) != 0)
       throw std::runtime_error("DeepSeek V4.1 decoder reset failed");
     state.failed = false;
     state.restoring = false;
@@ -760,4 +863,4 @@ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
     return false;
   }
 }
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive

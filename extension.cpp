@@ -6,13 +6,13 @@
 
 // The tool dialect is host-side and registers in every build, before any
 // runner is created. HIP builds register the provider from
-// gufo_deepseek41flash_text (provider.cpp); without HIP the probes register
+// gufo_deepseek41multidrive_text (provider.cpp); without HIP the probes register
 // with no execution factories.
-void deepseek41flash_register(gufo::ext::Registry& registry) {
+void deepseek41multidrive_register(gufo::ext::Registry& registry) {
   gufo::ext::RegisterToolDialect(
-      gufo::models::deepseek_v41_flash::ToolDialect());
+      gufo::models::deepseek41_multidrive::ToolDialect());
 #if !defined(ENGINE_ENABLE_HIP)
-  namespace ds41 = gufo::models::deepseek_v41_flash;
+  namespace ds41 = gufo::models::deepseek41_multidrive;
   registry.AddTextProvider({
       .id = "deepseek41",
       .probe = &ds41::ProbeDeepSeek41,

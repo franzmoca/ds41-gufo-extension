@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <gufo/ext/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,9 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <gufo/ext/json.hpp>
-
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 namespace {
 
@@ -219,4 +218,4 @@ void ScanDeepSeekToolCalls(
   }
 }
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive

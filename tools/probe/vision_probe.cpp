@@ -1,26 +1,26 @@
 // DeepSeek V4.1 Flash vision probe.
 //
-//   ds41_vision_probe --image IMAGE [--pixels OUT.rgb]
+//   md41_vision_probe --image IMAGE [--pixels OUT.rgb]
 //     decodes, plans and pads like the prompt builder; prints the grid and
 //     writes the padded RGB8 pixels.
-//   ds41_vision_probe --image IMAGE --mmproj MMPROJ --output SPAN.f32
+//   md41_vision_probe --image IMAGE --mmproj MMPROJ --output SPAN.f32
 //                     [--repeat N]
 //     also encodes the image on the GPU and writes the span's FP32 rows
-//     (tools/ds41/vision_reference.py --compare reads them).
+//     (tools/models/deepseek41multidrive/vision_reference.py --compare reads them).
 #include <hip/hip_runtime.h>
 
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <gufo/ext/image.hpp>
 #include <iostream>
 #include <string>
 #include <vector>
 
-#include <gufo/ext/image.hpp>
 #include "vision/encoder.hpp"
 #include "vision/prompt.hpp"
 
-namespace vision = gufo::models::deepseek_v41_flash::vision;
+namespace vision = gufo::models::deepseek41_multidrive::vision;
 
 int main(int argc, char** argv) {
   std::string image_path, pixels_path, mmproj, output;
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     }
   }
   if (image_path.empty()) {
-    std::cerr << "usage: ds41_vision_probe --image IMAGE [--pixels OUT.rgb] "
+    std::cerr << "usage: md41_vision_probe --image IMAGE [--pixels OUT.rgb] "
                  "[--mmproj MMPROJ --output SPAN.f32 [--repeat N]]\n";
     return 2;
   }

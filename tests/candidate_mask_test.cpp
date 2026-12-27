@@ -51,10 +51,10 @@ std::size_t Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t block,
   (void)hipMalloc(&d_select, (std::size_t)n * topk * sizeof(uint32_t));
   (void)hipMemset(d_mask, 0xff, mask_bytes);
   if (!d_score || !d_mask || !d_blocks || !d_select ||
-      ds41_v41_candidate_mask(d_score, stride, d_mask, mask_words, d_blocks,
+      md41_v41_candidate_mask(d_score, stride, d_mask, mask_words, d_blocks,
                               block_stride, d_select, pos0, n, ratio, block,
                               topk) ||
-      ds41_v41_apply_mask(d_score, stride, d_mask, mask_words, pos0, n, ratio,
+      md41_v41_apply_mask(d_score, stride, d_mask, mask_words, pos0, n, ratio,
                           block) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "launch failed\n");
@@ -105,7 +105,7 @@ std::size_t Case(uint32_t pos0, uint32_t n, uint32_t ratio, uint32_t block,
   return bad;
 }
 
-/* ds41_v41_topk alone, with keys drawn from `levels` values so the threshold
+/* md41_v41_topk alone, with keys drawn from `levels` values so the threshold
  * is tied: keys above it in index order, then the first tied keys. */
 std::size_t Topk(uint32_t pos0, uint32_t n, uint32_t k, uint32_t levels,
                  std::mt19937& rng) {
@@ -119,7 +119,7 @@ std::size_t Topk(uint32_t pos0, uint32_t n, uint32_t k, uint32_t levels,
   uint32_t* d_out = nullptr;
   (void)hipMalloc(&d_out, (std::size_t)n * k * sizeof(uint32_t));
   if (!d_score || !d_out ||
-      ds41_v41_topk(d_score, stride, d_out, k, pos0, n, 1, 1) ||
+      md41_v41_topk(d_score, stride, d_out, k, pos0, n, 1, 1) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "topk launch failed\n");
     return SIZE_MAX;
@@ -200,17 +200,17 @@ std::size_t CandidateScores(uint32_t pos0, uint32_t n, uint32_t kept,
   (void)hipMalloc(&ids, (size_t)2 * n * k * sizeof(uint32_t));
   const auto run = [&](bool candidate) -> int {
     if (candidate)
-      return ds41_v41_indexer_score_candidates(dq, {dc, ds}, dw, 0.0625f,
+      return md41_v41_indexer_score_candidates(dq, {dc, ds}, dw, 0.0625f,
                                                compact, len, dm, words, scratch,
                                                kept, pos0, n, 1);
-    return ds41_v41_indexer_score(dq, {dc, ds}, dw, 0.0625f, dense, len, pos0,
+    return md41_v41_indexer_score(dq, {dc, ds}, dw, 0.0625f, dense, len, pos0,
                                   n, 1, heads, dim) ||
-           ds41_v41_apply_mask(dense, len, dm, words, pos0, n, 1, block);
+           md41_v41_apply_mask(dense, len, dm, words, pos0, n, 1, block);
   };
   if (!dq || !dw || !dc || !ds || !dm || !dense || !compact || !scratch ||
       !ids || run(false) || run(true) ||
-      ds41_v41_topk(dense, len, ids, k, pos0, n, 1, 1) ||
-      ds41_v41_topk(compact, len, ids + (size_t)n * k, k, pos0, n, 1, 1) ||
+      md41_v41_topk(dense, len, ids, k, pos0, n, 1, 1) ||
+      md41_v41_topk(compact, len, ids + (size_t)n * k, k, pos0, n, 1, 1) ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fprintf(stderr, "candidate score launch failed\n");
     return SIZE_MAX;

@@ -3,7 +3,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
@@ -12,17 +11,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/file.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
+#if defined(__linux__)
+#include <fcntl.h>  // posix_fadvise
+#endif
 
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -30,17 +28,27 @@
 #include <vector>
 
 #include "../kernels/rocm/resident_api.h"
+#include "engram_row_cache.h"
 #include "expert_store.h"
 #include "model.h"
 #include "model_data_internal.h"
 #include "native_internal.h"
+#include "tp.h"
 #include "v41_dspark.h"
+#include <gufo/ext/experimental/buffer_sink.hpp>
+#include <gufo/ext/experimental/expert_stream.hpp>
+
+#include "store/store.hpp"
+#include "store/store_setup.hpp"
+
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/mapped_prefetch.hpp>
+#include <gufo/ext/memory_need.hpp>
+#include <gufo/ext/platform/publish.hpp>
 
 static uint32_t g_ds41_compress_ratios[DS41_N_LAYER] = {0};
 
-static int g_ds41_lock_fd = -1;
+static gufo::platform::FileLock g_ds41_lock;
 
 /* =========================================================================
  * GGUF Quant Block Formats.
@@ -87,34 +95,34 @@ static_assert(sizeof(block_iq2_xxs) == 66);
  */
 
 #define DS41_GGUF_MAGIC 0x46554747u /* "GGUF", little endian. */
-struct ds41_cursor {
+struct md41_cursor {
   const uint8_t* base;
   uint64_t size;
   uint64_t pos;
   char error[256];
 };
 
-[[noreturn]] static void ds41_die(const char* msg) {
+[[noreturn]] static void md41_die(const char* msg) {
   throw std::runtime_error(msg);
 }
 
 /* Attention compression is read from GGUF metadata after validating that it
  * matches the exact layout expected for the loaded model shape. */
-uint32_t ds41_layer_compress_ratio(uint32_t il) {
+uint32_t md41_layer_compress_ratio(uint32_t il) {
   if (il >= DS41_N_LAYER)
-    ds41_die("DeepSeek4 layer index is outside the loaded model layout");
+    md41_die("DeepSeek4 layer index is outside the loaded model layout");
   return g_ds41_compress_ratios[il];
 }
 
-static uint32_t ds41_expected_layer_compress_ratio(uint32_t il) {
+static uint32_t md41_expected_layer_compress_ratio(uint32_t il) {
   if (il >= DS41_N_LAYER)
-    ds41_die("DeepSeek4 layer index is outside the loaded model layout");
+    md41_die("DeepSeek4 layer index is outside the loaded model layout");
   if (il < 2)
     return 0;
   return il < DS41_CANDIDATE_SOURCE_LAYER ? 2u : 1u;
 }
 
-bool ds41_layer_is_kv_source(uint32_t il) {
+bool md41_layer_is_kv_source(uint32_t il) {
   for (uint32_t layer : DS41_KV_SOURCE_LAYERS) {
     if (layer == il)
       return true;
@@ -122,12 +130,12 @@ bool ds41_layer_is_kv_source(uint32_t il) {
   return false;
 }
 
-uint32_t ds41_layer_layout_state_ratio(uint32_t il) {
-  return ds41_layer_is_kv_source(il) ? ds41_expected_layer_compress_ratio(il)
+uint32_t md41_layer_layout_state_ratio(uint32_t il) {
+  return md41_layer_is_kv_source(il) ? md41_expected_layer_compress_ratio(il)
                                      : 0;
 }
 
-bool ds41_layer_is_index_source(uint32_t il) {
+bool md41_layer_is_index_source(uint32_t il) {
   for (uint32_t layer : DS41_INDEX_SOURCE_LAYERS) {
     if (layer == il)
       return true;
@@ -135,7 +143,7 @@ bool ds41_layer_is_index_source(uint32_t il) {
   return false;
 }
 
-int ds41_layer_engram_slot(uint32_t il) {
+int md41_layer_engram_slot(uint32_t il) {
   for (uint32_t i = 0; i < DS41_N_ENGRAM_LAYER; i++) {
     if (DS41_ENGRAM_LAYERS[i] == il)
       return (int)i;
@@ -143,17 +151,12 @@ int ds41_layer_engram_slot(uint32_t il) {
   return -1;
 }
 
-static void ds41_die_errno(const char* what, const char* path) {
-  fprintf(stderr, "ds41: %s '%s': %s\n", what, path, strerror(errno));
-  throw std::runtime_error("incompatible or invalid DeepSeek artifact");
-}
-
-static bool ds41_streq(ds41_str s, const char* z) {
+static bool md41_streq(md41_str s, const char* z) {
   size_t n = strlen(z);
   return s.len == n && memcmp(s.ptr, z, n) == 0;
 }
 
-static bool ds41_str_eq(ds41_str a, ds41_str b) {
+static bool md41_str_eq(md41_str a, md41_str b) {
   return a.len == b.len && memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
@@ -167,33 +170,33 @@ static uint64_t hash_bytes(const void* ptr, uint64_t len) {
   return h;
 }
 
-void* ds41_xcalloc(size_t n, size_t size) {
+void* md41_xcalloc(size_t n, size_t size) {
   void* p = calloc(n, size);
   if (!p)
-    ds41_die("out of memory");
+    md41_die("out of memory");
   return p;
 }
 
-void* ds41_xmalloc(size_t size) {
+void* md41_xmalloc(size_t size) {
   void* p = malloc(size);
   if (!p)
-    ds41_die("out of memory");
+    md41_die("out of memory");
   return p;
 }
 
-double ds41_now_seconds(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec * 1.0e-9;
+double md41_now_seconds(void) {
+  return std::chrono::duration<double>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
-static void cursor_error(ds41_cursor* c, const char* msg) {
+static void cursor_error(md41_cursor* c, const char* msg) {
   if (c->error[0] == '\0') {
     snprintf(c->error, sizeof(c->error), "%s at byte %" PRIu64, msg, c->pos);
   }
 }
 
-static bool cursor_has(ds41_cursor* c, uint64_t n) {
+static bool cursor_has(md41_cursor* c, uint64_t n) {
   if (n > c->size || c->pos > c->size - n) {
     cursor_error(c, "truncated GGUF file");
     return false;
@@ -203,7 +206,7 @@ static bool cursor_has(ds41_cursor* c, uint64_t n) {
 
 /* Rejects a count of `n` records, each at least `min_bytes` long, that
  * cannot fit in the bytes left, before the count sizes a table. */
-static bool cursor_has_records(ds41_cursor* c, uint64_t n,
+static bool cursor_has_records(md41_cursor* c, uint64_t n,
                                uint64_t min_bytes) {
   if (n > (c->size - c->pos) / min_bytes) {
     cursor_error(c, "GGUF record count exceeds the file");
@@ -212,7 +215,7 @@ static bool cursor_has_records(ds41_cursor* c, uint64_t n,
   return true;
 }
 
-static bool cursor_read(ds41_cursor* c, void* dst, uint64_t n) {
+static bool cursor_read(md41_cursor* c, void* dst, uint64_t n) {
   if (!cursor_has(c, n))
     return false;
   memcpy(dst, c->base + c->pos, (size_t)n);
@@ -220,22 +223,22 @@ static bool cursor_read(ds41_cursor* c, void* dst, uint64_t n) {
   return true;
 }
 
-static bool cursor_skip(ds41_cursor* c, uint64_t n) {
+static bool cursor_skip(md41_cursor* c, uint64_t n) {
   if (!cursor_has(c, n))
     return false;
   c->pos += n;
   return true;
 }
 
-static bool cursor_u32(ds41_cursor* c, uint32_t* v) {
+static bool cursor_u32(md41_cursor* c, uint32_t* v) {
   return cursor_read(c, v, sizeof(*v));
 }
 
-static bool cursor_u64(ds41_cursor* c, uint64_t* v) {
+static bool cursor_u64(md41_cursor* c, uint64_t* v) {
   return cursor_read(c, v, sizeof(*v));
 }
 
-static bool cursor_string(ds41_cursor* c, ds41_str* s) {
+static bool cursor_string(md41_cursor* c, md41_str* s) {
   uint64_t len;
   if (!cursor_u64(c, &len))
     return false;
@@ -247,7 +250,7 @@ static bool cursor_string(ds41_cursor* c, ds41_str* s) {
   return true;
 }
 
-uint64_t ds41_align_up(uint64_t value, uint64_t alignment) {
+uint64_t md41_align_up(uint64_t value, uint64_t alignment) {
   uint64_t rem = value % alignment;
   return rem == 0 ? value : value + alignment - rem;
 }
@@ -293,7 +296,7 @@ static constexpr auto gguf_types = [] {
   types[6] = {"q5_0", 32, 22};
   types[7] = {"q5_1", 32, 24};
   types[8] = {"q8_0", 32, 34};
-  types[9] = {"q8_1", 32, 40};
+  types[9] = {"q8_1", 32, 36};
   types[10] = {"q2_k", 256, 84};
   types[11] = {"q3_k", 256, 110};
   types[12] = {"q4_k", 256, 144};
@@ -342,7 +345,7 @@ static uint64_t scalar_value_size(uint32_t type) {
   }
 }
 
-static bool skip_value(ds41_cursor* c, uint32_t type, int depth) {
+static bool skip_value(md41_cursor* c, uint32_t type, int depth) {
   if (depth > 8) {
     cursor_error(c, "metadata array nesting is too deep");
     return false;
@@ -353,7 +356,7 @@ static bool skip_value(ds41_cursor* c, uint32_t type, int depth) {
     return cursor_skip(c, scalar);
 
   if (type == GGUF_VALUE_STRING) {
-    ds41_str ignored;
+    md41_str ignored;
     return cursor_string(c, &ignored);
   }
 
@@ -393,7 +396,7 @@ static const gguf_type_info* tensor_type(uint32_t type) {
   return &gguf_types[type];
 }
 
-const char* ds41_tensor_type_name(uint32_t type) {
+const char* md41_tensor_type_name(uint32_t type) {
   const gguf_type_info* info = tensor_type(type);
   return info ? info->name : "unknown";
 }
@@ -409,14 +412,15 @@ static bool tensor_nbytes(uint32_t type, uint64_t elements, uint64_t* bytes) {
   return true;
 }
 
-static ds41_cursor cursor_at(const ds41_model* m, uint64_t pos) {
-  ds41_cursor c{m->map, m->size, pos, {0}};
+/* Metadata values are kept from the first shard, which starts at offset 0. */
+static md41_cursor cursor_at(const md41_model* m, uint64_t pos) {
+  md41_cursor c{m->shard_data[0], m->shard_size[0], pos, {0}};
   return c;
 }
 
-static ds41_kv* model_find_kv(const ds41_model* m, const char* key) {
+static md41_kv* model_find_kv(const md41_model* m, const char* key) {
   for (uint64_t i = 0; i < m->n_kv; i++) {
-    if (ds41_streq(m->kv[i].key, key))
+    if (md41_streq(m->kv[i].key, key))
       return &m->kv[i];
   }
   return nullptr;
@@ -424,12 +428,12 @@ static ds41_kv* model_find_kv(const ds41_model* m, const char* key) {
 
 /* A u32 value; a non-negative int32 also qualifies (llama.cpp writes layer
  * ids that way). */
-static bool model_get_u32(const ds41_model* m, const char* key, uint32_t* out) {
-  ds41_kv* kv = model_find_kv(m, key);
+static bool model_get_u32(const md41_model* m, const char* key, uint32_t* out) {
+  md41_kv* kv = model_find_kv(m, key);
   if (kv && kv->type == GGUF_VALUE_UINT16) {
     /* llama.cpp writes split.no and split.count as u16. */
     uint16_t v = 0;
-    ds41_cursor c = cursor_at(m, kv->value_pos);
+    md41_cursor c = cursor_at(m, kv->value_pos);
     if (!cursor_read(&c, &v, sizeof(v)))
       return false;
     *out = v;
@@ -437,17 +441,17 @@ static bool model_get_u32(const ds41_model* m, const char* key, uint32_t* out) {
   }
   if (!kv || (kv->type != GGUF_VALUE_UINT32 && kv->type != GGUF_VALUE_INT32))
     return false;
-  ds41_cursor c = cursor_at(m, kv->value_pos);
+  md41_cursor c = cursor_at(m, kv->value_pos);
   if (!cursor_u32(&c, out))
     return false;
   return kv->type == GGUF_VALUE_UINT32 || (int32_t)*out >= 0;
 }
 
-static bool model_get_u64(const ds41_model* m, const char* key, uint64_t* out) {
-  ds41_kv* kv = model_find_kv(m, key);
+static bool model_get_u64(const md41_model* m, const char* key, uint64_t* out) {
+  md41_kv* kv = model_find_kv(m, key);
   if (!kv)
     return false;
-  ds41_cursor c = cursor_at(m, kv->value_pos);
+  md41_cursor c = cursor_at(m, kv->value_pos);
   if (kv->type == GGUF_VALUE_UINT64) {
     return cursor_u64(&c, out);
   }
@@ -461,11 +465,11 @@ static bool model_get_u64(const ds41_model* m, const char* key, uint64_t* out) {
   return false;
 }
 
-static bool model_get_f32(const ds41_model* m, const char* key, float* out) {
-  ds41_kv* kv = model_find_kv(m, key);
+static bool model_get_f32(const md41_model* m, const char* key, float* out) {
+  md41_kv* kv = model_find_kv(m, key);
   if (!kv)
     return false;
-  ds41_cursor c = cursor_at(m, kv->value_pos);
+  md41_cursor c = cursor_at(m, kv->value_pos);
   if (kv->type == GGUF_VALUE_FLOAT32) {
     return cursor_read(&c, out, sizeof(*out));
   }
@@ -493,11 +497,11 @@ static bool model_get_f32(const ds41_model* m, const char* key, float* out) {
   return false;
 }
 
-static bool model_get_bool(const ds41_model* m, const char* key, bool* out) {
-  ds41_kv* kv = model_find_kv(m, key);
+static bool model_get_bool(const md41_model* m, const char* key, bool* out) {
+  md41_kv* kv = model_find_kv(m, key);
   if (!kv || kv->type != GGUF_VALUE_BOOL)
     return false;
-  ds41_cursor c = cursor_at(m, kv->value_pos);
+  md41_cursor c = cursor_at(m, kv->value_pos);
   uint8_t v = 0;
   if (!cursor_read(&c, &v, sizeof(v)))
     return false;
@@ -505,19 +509,19 @@ static bool model_get_bool(const ds41_model* m, const char* key, bool* out) {
   return true;
 }
 
-struct ds41_array_ref {
+struct md41_array_ref {
   uint32_t type;
   uint64_t len;
   uint64_t data_pos;
 };
 
-static bool model_get_array(const ds41_model* m, const char* key,
-                            ds41_array_ref* out) {
-  ds41_kv* kv = model_find_kv(m, key);
+static bool model_get_array(const md41_model* m, const char* key,
+                            md41_array_ref* out) {
+  md41_kv* kv = model_find_kv(m, key);
   if (!kv || kv->type != GGUF_VALUE_ARRAY)
     return false;
 
-  ds41_cursor c = cursor_at(m, kv->value_pos);
+  md41_cursor c = cursor_at(m, kv->value_pos);
   if (!cursor_u32(&c, &out->type))
     return false;
   if (!cursor_u64(&c, &out->len))
@@ -526,134 +530,132 @@ static bool model_get_array(const ds41_model* m, const char* key,
   return true;
 }
 
-bool ds41_model_string_array_begin(const ds41_model* model, const char* key,
-                                   ds41_string_iterator* iterator) {
+bool md41_model_string_array_begin(const md41_model* model, const char* key,
+                                   md41_string_iterator* iterator) {
   if (!model || !key || !iterator)
     return false;
 
-  ds41_array_ref array;
+  md41_array_ref array;
   if (!model_get_array(model, key, &array) || array.type != GGUF_VALUE_STRING) {
     return false;
   }
-  *iterator = ds41_string_iterator{model, array.data_pos, array.len};
+  *iterator = md41_string_iterator{model, array.data_pos, array.len};
   return true;
 }
 
-bool ds41_model_string_array_next(ds41_string_iterator* iterator,
-                                  ds41_string_view* value) {
+bool md41_model_string_array_next(md41_string_iterator* iterator,
+                                  md41_string_view* value) {
   if (!iterator || !value || !iterator->model || iterator->remaining == 0) {
     return false;
   }
 
-  ds41_cursor cursor = cursor_at(iterator->model, iterator->pos);
-  ds41_str string;
+  md41_cursor cursor = cursor_at(iterator->model, iterator->pos);
+  md41_str string;
   if (!cursor_string(&cursor, &string))
     return false;
   iterator->pos = cursor.pos;
   iterator->remaining--;
-  *value = ds41_string_view{string.ptr, string.len};
+  *value = md41_string_view{string.ptr, string.len};
   return true;
 }
 
-static void model_close(ds41_model* m) {
+static void model_close(md41_model* m) {
   if (!m)
     return;
   free(m->kv);
   free(m->tensors);
-  if (m->map)
-    munmap((void*)m->map, (size_t)m->size);
   for (uint32_t i = 0; i < m->n_shards; i++) {
-    if (m->shard_fd[i] >= 0)
-      close(m->shard_fd[i]);
+    m->shard_map[i].Close();
+    if (gufo::platform::FileValid(m->shard_fd[i]))
+      gufo::platform::CloseFile(m->shard_fd[i]);
   }
   memset(m, 0, sizeof(*m));
-  m->fd = -1;
 }
 
 /* Read one shard's GGUF metadata table. Values stay in the mapping; only the
  * first shard's keys are kept, the others carry split bookkeeping. */
-static void parse_metadata(ds41_model* m, ds41_cursor* c, uint64_t n_kv,
+static void parse_metadata(md41_model* m, md41_cursor* c, uint64_t n_kv,
                            bool keep) {
   /* A key/value pair takes a key length, a value type and one value byte. */
   if (!cursor_has_records(c, n_kv, 8 + 4 + 1))
-    ds41_die(c->error);
+    md41_die(c->error);
   if (keep) {
-    m->kv = static_cast<ds41_kv*>(
+    m->kv = static_cast<md41_kv*>(
         calloc(static_cast<size_t>(n_kv), sizeof(m->kv[0])));
     if (!m->kv)
-      ds41_die("out of memory while allocating metadata table");
+      md41_die("out of memory while allocating metadata table");
     m->n_kv = n_kv;
     m->alignment = 32;
   }
   uint64_t alignment = 32;
   for (uint64_t i = 0; i < n_kv; i++) {
-    ds41_kv kv{};
+    md41_kv kv{};
     if (!cursor_string(c, &kv.key))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (!cursor_u32(c, &kv.type))
-      ds41_die(c->error);
+      md41_die(c->error);
     kv.value_pos = c->pos;
-    if (ds41_streq(kv.key, "general.alignment") &&
+    if (md41_streq(kv.key, "general.alignment") &&
         kv.type == GGUF_VALUE_UINT32) {
-      ds41_cursor tmp = *c;
+      md41_cursor tmp = *c;
       uint32_t value;
       if (cursor_u32(&tmp, &value) && value != 0)
         alignment = value;
     }
     if (!skip_value(c, kv.type, 0))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (keep)
       m->kv[i] = kv;
   }
   if (keep)
     m->alignment = alignment;
   if (alignment != m->alignment)
-    ds41_die("GGUF shards use different alignments");
+    md41_die("GGUF shards use different alignments");
 }
 
 /* Append one shard's tensor directory, converting relative offsets to
  * offsets in the combined mapping. Tensor bytes are never copied here. */
-static void parse_tensors(ds41_model* m, ds41_cursor* c, uint32_t shard,
+static void parse_tensors(md41_model* m, md41_cursor* c, uint32_t shard,
                           uint64_t n_tensors) {
   const uint64_t first = m->n_tensors;
   /* An entry takes a name length, a rank, one dimension, a type and an
    * offset. The bound keeps the table size below the mapping's. */
   if (!cursor_has_records(c, n_tensors, 8 + 4 + 8 + 4 + 8))
-    ds41_die(c->error);
+    md41_die(c->error);
   const uint64_t total = first + n_tensors;
   if (total < first || total > SIZE_MAX / sizeof(m->tensors[0]))
-    ds41_die("GGUF tensor count overflow");
-  ds41_tensor* grown = static_cast<ds41_tensor*>(
+    md41_die("GGUF tensor count overflow");
+  md41_tensor* grown = static_cast<md41_tensor*>(
       realloc(m->tensors, static_cast<size_t>(total) * sizeof(m->tensors[0])));
   if (!grown)
-    ds41_die("out of memory while allocating tensor table");
+    md41_die("out of memory while allocating tensor table");
   m->tensors = grown;
   memset(m->tensors + first, 0,
          static_cast<size_t>(n_tensors) * sizeof(m->tensors[0]));
   m->n_tensors = total;
 
   for (uint64_t i = first; i < m->n_tensors; i++) {
-    ds41_tensor* t = &m->tensors[i];
+    md41_tensor* t = &m->tensors[i];
     if (!cursor_string(c, &t->name))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (!cursor_u32(c, &t->ndim))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (t->ndim == 0 || t->ndim > DS41_MAX_DIMS) {
-      ds41_die("tensor has an unsupported number of dimensions");
+      md41_die("tensor has an unsupported number of dimensions");
     }
     t->elements = 1;
     for (uint32_t d = 0; d < t->ndim; d++) {
       if (!cursor_u64(c, &t->dim[d]))
-        ds41_die(c->error);
+        md41_die(c->error);
       if (t->dim[d] != 0 && t->elements > UINT64_MAX / t->dim[d]) {
-        ds41_die("tensor element count overflow");
+        md41_die("tensor element count overflow");
       }
       t->elements *= t->dim[d];
     }
     if (!cursor_u32(c, &t->type))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (!cursor_u64(c, &t->rel_offset))
-      ds41_die(c->error);
+      md41_die(c->error);
     if (!tensor_nbytes(t->type, t->elements, &t->bytes)) {
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kWarn, "ds41",
@@ -664,16 +666,16 @@ static void parse_tensors(ds41_model* m, ds41_cursor* c, uint32_t shard,
 
   const uint64_t base = m->shard_offset[shard];
   const uint64_t limit = base + m->shard_size[shard];
-  const uint64_t data_pos = base + ds41_align_up(c->pos - base, m->alignment);
+  const uint64_t data_pos = base + md41_align_up(c->pos, m->alignment);
   if (shard == 0)
     m->tensor_data_pos = data_pos;
   for (uint64_t i = first; i < m->n_tensors; i++) {
-    ds41_tensor* t = &m->tensors[i];
+    md41_tensor* t = &m->tensors[i];
     if (t->rel_offset > UINT64_MAX - data_pos)
-      ds41_die("tensor offset overflow");
+      md41_die("tensor offset overflow");
     t->abs_offset = data_pos + t->rel_offset;
     if (t->abs_offset > limit || t->bytes > limit - t->abs_offset) {
-      ds41_die("tensor points outside its GGUF shard");
+      md41_die("tensor points outside its GGUF shard");
     }
     if (t->bytes > m->max_tensor_bytes)
       m->max_tensor_bytes = t->bytes;
@@ -693,7 +695,7 @@ static std::vector<std::string> model_shard_paths(const char* path) {
   const std::string count_text = first.substr(at + strlen(kSuffix), 5);
   const int count = atoi(count_text.c_str());
   if (count < 1 || count > (int)DS41_MAX_SHARDS)
-    ds41_die("unsupported GGUF shard count");
+    md41_die("unsupported GGUF shard count");
   std::vector<std::string> paths;
   for (int i = 1; i <= count; i++) {
     char index[8];
@@ -704,69 +706,52 @@ static std::vector<std::string> model_shard_paths(const char* path) {
   return paths;
 }
 
-/* Open every shard and map them back to back into one reserved range. A
- * 2 MiB gap separates shards so merged upload spans never cross a file. */
-static void model_open(ds41_model* m, const std::vector<std::string>& paths) {
+/* Open and map every shard on its own; shard i takes offsets from
+ * shard_offset[i] in the combined layout. A 2 MiB gap separates shards so
+ * merged upload spans never cross a file. */
+static void model_open(md41_model* m, const std::vector<std::string>& paths) {
   memset(m, 0, sizeof(*m));
-  m->fd = -1;
   static constexpr uint64_t kShardGap = 2ull << 20;
 
   uint64_t total = 0;
   for (size_t i = 0; i < paths.size(); i++) {
-    m->shard_fd[i] = -1;
+    m->shard_fd[i] = gufo::platform::kInvalidFile;
   }
   m->n_shards = (uint32_t)paths.size();
   for (size_t i = 0; i < paths.size(); i++) {
-    const int fd = open(paths[i].c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
-      ds41_die_errno("cannot open model", paths[i].c_str());
-      ds41_die("cannot open model shard");
+    std::string error;
+    m->shard_fd[i] = gufo::platform::OpenReadFile(paths[i], &error);
+    if (!gufo::platform::FileValid(m->shard_fd[i]) ||
+        !m->shard_map[i].Open(paths[i], gufo::platform::MapHint::kNone, &error)) {
+      fprintf(stderr, "ds41: cannot open or map model shard %s: %s\n",
+              paths[i].c_str(), error.c_str());
+      md41_die("cannot open or map model shard");
     }
-    m->shard_fd[i] = fd;
-    struct stat st;
-    if (fstat(fd, &st) == -1)
-      ds41_die("cannot stat model shard");
-    if (st.st_size < 32)
-      ds41_die("model shard is too small to be GGUF");
+    if (m->shard_map[i].size < 32)
+      md41_die("model shard is too small to be GGUF");
+    m->shard_data[i] = static_cast<const uint8_t*>(m->shard_map[i].data);
     m->shard_offset[i] = total;
-    m->shard_size[i] = (uint64_t)st.st_size;
-    total = ds41_align_up(total + (uint64_t)st.st_size, kShardGap) + kShardGap;
+    m->shard_size[i] = (uint64_t)m->shard_map[i].size;
+    total = md41_align_up(total + m->shard_size[i], kShardGap) + kShardGap;
   }
-  m->fd = m->shard_fd[0];
-
-  void* region = mmap(NULL, (size_t)total, PROT_NONE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (region == MAP_FAILED)
-    ds41_die("cannot reserve the model address range");
-  m->map = static_cast<const uint8_t*>(region);
   m->size = total;
-  for (uint32_t i = 0; i < m->n_shards; i++) {
-    void* at = (uint8_t*)region + m->shard_offset[i];
-    void* mapped = mmap(at, (size_t)m->shard_size[i], PROT_READ,
-                        MAP_SHARED | MAP_FIXED, m->shard_fd[i], 0);
-    if (mapped == MAP_FAILED) {
-      ds41_die_errno("cannot mmap model", paths[i].c_str());
-      ds41_die("cannot mmap model shard");
-    }
-  }
 
   for (uint32_t i = 0; i < m->n_shards; i++) {
-    ds41_cursor c{
-        m->map, m->shard_offset[i] + m->shard_size[i], m->shard_offset[i], {0}};
+    md41_cursor c{m->shard_data[i], m->shard_size[i], 0, {0}};
     uint32_t magic, version;
     uint64_t n_tensors, n_kv;
     if (!cursor_u32(&c, &magic))
-      ds41_die(c.error);
+      md41_die(c.error);
     if (magic != DS41_GGUF_MAGIC)
-      ds41_die("model shard is not a GGUF file");
+      md41_die("model shard is not a GGUF file");
     if (!cursor_u32(&c, &version))
-      ds41_die(c.error);
+      md41_die(c.error);
     if (version != 3)
-      ds41_die("only GGUF v3 is supported");
+      md41_die("only GGUF v3 is supported");
     if (!cursor_u64(&c, &n_tensors))
-      ds41_die(c.error);
+      md41_die(c.error);
     if (!cursor_u64(&c, &n_kv))
-      ds41_die(c.error);
+      md41_die(c.error);
     if (i == 0)
       m->version = version;
     parse_metadata(m, &c, n_kv, i == 0);
@@ -774,7 +759,7 @@ static void model_open(ds41_model* m, const std::vector<std::string>& paths) {
   }
 }
 
-void ds41_model_open(ds41_model* m, const char* path) {
+void md41_model_open(md41_model* m, const char* path) {
   const std::vector<std::string> paths = model_shard_paths(path);
   try {
     model_open(m, paths);
@@ -784,11 +769,11 @@ void ds41_model_open(ds41_model* m, const char* path) {
   }
 }
 
-void ds41_model_close(ds41_model* m) {
+void md41_model_close(md41_model* m) {
   model_close(m);
 }
 
-static ds41_tensor* model_find_tensor(const ds41_model* m, const char* name) {
+static md41_tensor* model_find_tensor(const md41_model* m, const char* name) {
   const size_t len = strlen(name);
   for (uint64_t i = 0; i < m->n_tensors; i++) {
     if (m->tensors[i].name.len == len &&
@@ -805,48 +790,53 @@ struct accelerator_tensor_span {
 };
 
 /* Spans never split a tensor: device lookups need each tensor in one range. */
-static uint64_t accelerator_rocm_preload_span_bytes(const ds41_model* m) {
+static uint64_t accelerator_rocm_preload_span_bytes(const md41_model* m) {
   const uint64_t floor = 1024ull * 1048576ull;
   return m->max_tensor_bytes > floor ? m->max_tensor_bytes : floor;
 }
 
 /* The token embedding is dequantized on the host one row per token, so it
  * stays in the mapped file instead of taking device memory. */
-static bool tensor_device_resident(const ds41_tensor* t, const ds41_weights* weights, bool streaming) {
+static bool tensor_device_resident(const md41_tensor* t, const md41_weights* weights, bool streaming) {
   static const char kHostOnly[] = "token_embd.weight";
   if (t->name.len == sizeof(kHostOnly) - 1 && memcmp(t->name.ptr, kHostOnly, sizeof(kHostOnly) - 1) == 0)
     return false;
   if (streaming && weights)
-    for (const ds41_layer_weights& l : weights->layer)
+    for (const md41_layer_weights& l : weights->layer)
       if (t == l.ffn_gate_exps || t == l.ffn_up_exps || t == l.ffn_down_exps) return false;
   if (weights && weights->router_bf16)
-    for (const ds41_layer_weights& l : weights->layer)
+    for (const md41_layer_weights& l : weights->layer)
       if (t == l.ffn_gate_inp) return false;
   return true;
 }
 
-static uint64_t router_elements(const ds41_weights* w) {
+static uint64_t router_elements(const md41_weights* w) {
   return (uint64_t)DS41_N_EMBD * w->n_expert;
 }
 
-/* Narrows F32 routers to BF16 on the device when that is exact, so they run
- * the BF16 router kernels at half the bytes. Leaves router_bf16 NULL (the
- * F32 path) for BF16 routers or any value BF16 cannot hold. */
-static bool narrow_f32_routers(ds41_weights* w, const ds41_model* m) {
+/* Narrows F32 routers to BF16 when that is exact, so they run the BF16 router
+ * kernels at half the bytes. Empty (the F32 path) for BF16 routers or any value
+ * BF16 cannot hold. */
+static std::vector<uint16_t> narrow_f32_routers(const md41_weights* w, const md41_model* m) {
   for (uint32_t il = 0; il < DS41_N_LAYER; il++)
-    if (w->layer[il].ffn_gate_inp->type != DS41_TENSOR_F32) return true;
+    if (w->layer[il].ffn_gate_inp->type != DS41_TENSOR_F32) return {};
   const uint64_t elements = router_elements(w);
   std::vector<uint16_t> narrow((uint64_t)DS41_N_LAYER * elements);
   for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
-    const uint8_t* src = m->map + w->layer[il].ffn_gate_inp->abs_offset;
+    const uint8_t* src = md41_model_bytes(m, w->layer[il].ffn_gate_inp->abs_offset);
     uint16_t* dst = narrow.data() + (uint64_t)il * elements;
     for (uint64_t i = 0; i < elements; i++) {
       uint32_t bits;
       memcpy(&bits, src + 4 * i, 4);
-      if (bits & 0xffffu) return true;
+      if (bits & 0xffffu) return {};
       dst[i] = (uint16_t)(bits >> 16);
     }
   }
+  return narrow;
+}
+
+static bool upload_routers(md41_weights* w, const std::vector<uint16_t>& narrow) {
+  if (narrow.empty()) return true;
   const uint64_t bytes = narrow.size() * sizeof(uint16_t);
   void* p = NULL;
   if (hipMalloc(&p, bytes) != hipSuccess) return false;
@@ -858,18 +848,36 @@ static bool narrow_f32_routers(ds41_weights* w, const ds41_model* m) {
   return true;
 }
 
-static bool accelerator_cache_model_tensor_spans(const ds41_model* m,
-                                                 const ds41_weights* weights,
+static bool accelerator_cache_model_tensor_spans(const md41_model* m,
+                                                 const md41_weights* weights,
                                                  bool streaming,
                                                  uint64_t* cached_out) {
   std::vector<accelerator_tensor_span> spans;
   spans.reserve(static_cast<size_t>(m->n_tensors));
+  uint64_t packed = 0;
   for (uint64_t i = 0; i < m->n_tensors; i++) {
-    const ds41_tensor* t = &m->tensors[i];
+    const md41_tensor* t = &m->tensors[i];
     if (t->bytes == 0 || !tensor_device_resident(t, weights, streaming))
       continue;
     if (t->abs_offset > m->size || t->bytes > m->size - t->abs_offset) {
       return false;
+    }
+    /* A TP2 rank's rows of every expert lie a whole expert apart in the
+     * file: they upload packed, one expert after the next. */
+    if (md41_tensor_is_slice(t) && t->ndim == 3) {
+      const uint64_t row_bytes = t->bytes / t->dim[2];
+      const uint64_t column = (uint64_t)t->first_row * (row_bytes / t->dim[1]);
+      char label[96];
+      snprintf(label, sizeof(label), "tensor-rows:%" PRIu64, i);
+      if (md41_gpu_cache_model_rows(m, m->size, t->abs_offset - column, t->dim[2],
+                                    md41_tensor_expert_stride(t), column, row_bytes,
+                                    label) == 0) {
+        fprintf(stderr, "ds41: accelerator failed to cache the rank rows of tensor %" PRIu64 "\n",
+                i);
+        return false;
+      }
+      packed += t->bytes;
+      continue;
     }
     spans.push_back(
         accelerator_tensor_span{t->abs_offset, t->abs_offset + t->bytes});
@@ -881,7 +889,7 @@ static bool accelerator_cache_model_tensor_spans(const ds41_model* m,
             });
 
   const uint64_t max_span = accelerator_rocm_preload_span_bytes(m);
-  uint64_t cached = 0;
+  uint64_t cached = packed;
   uint64_t merged = 0;
   for (size_t i = 0; i < spans.size();) {
     uint64_t off = spans[i].off;
@@ -899,7 +907,7 @@ static bool accelerator_cache_model_tensor_spans(const ds41_model* m,
         chunk_end = off + max_span;
       char label[96];
       snprintf(label, sizeof(label), "tensor-span:%" PRIu64, merged);
-      if (ds41_gpu_cache_model_range(m->map, m->size, off, chunk_end - off,
+      if (md41_gpu_cache_model_range(m, m->size, off, chunk_end - off,
                                      label) == 0) {
         fprintf(stderr,
                 "ds41: accelerator failed to cache model tensor span %" PRIu64
@@ -917,20 +925,20 @@ static bool accelerator_cache_model_tensor_spans(const ds41_model* m,
   return true;
 }
 
-static bool accelerator_cache_model_tensors(const ds41_model* m, const ds41_weights* weights, bool streaming) {
-  if (!m || !m->map || m->size == 0)
+static bool accelerator_cache_model_tensors(const md41_model* m, const md41_weights* weights, bool streaming) {
+  if (!m || m->n_shards == 0 || m->size == 0)
     return false;
 
-  const double t0 = ds41_now_seconds();
+  const double t0 = md41_now_seconds();
   uint64_t cached = 0;
   const bool cache_ok = accelerator_cache_model_tensor_spans(m, weights, streaming, &cached);
-  const bool upload_ok = ds41_gpu_release_model_staging() != 0;
+  const bool upload_ok = md41_gpu_release_model_staging() != 0;
   if (!cache_ok || !upload_ok)
     return false;
   if (cached != 0) {
-    const double t1 = ds41_now_seconds();
+    const double t1 = md41_now_seconds();
     gufo::server::Logger::LogFormatted(
-        gufo::server::LogLevel::kInfo, "ds4",
+        gufo::server::LogLevel::kInfo, "ds41",
         "ROCm startup model cache prepared %.2f GiB of tensor spans in "
         "%.3fs",
         (double)cached / 1073741824.0, t1 - t0);
@@ -948,7 +956,7 @@ static bool accelerator_cache_model_tensors(const ds41_model* m, const ds41_weig
  * lookup.  Shape validation is intentionally strict.
  */
 
-static uint32_t required_u32(const ds41_model* m, const char* key) {
+static uint32_t required_u32(const md41_model* m, const char* key) {
   uint32_t v = 0;
   if (!model_get_u32(m, key, &v)) {
     fprintf(stderr, "ds41: required metadata key is missing: %s\n", key);
@@ -957,7 +965,7 @@ static uint32_t required_u32(const ds41_model* m, const char* key) {
   return v;
 }
 
-static float required_f32(const ds41_model* m, const char* key) {
+static float required_f32(const md41_model* m, const char* key) {
   float v = 0.0f;
   if (!model_get_f32(m, key, &v)) {
     fprintf(stderr, "ds41: required metadata key is missing: %s\n", key);
@@ -966,7 +974,7 @@ static float required_f32(const ds41_model* m, const char* key) {
   return v;
 }
 
-static bool required_bool(const ds41_model* m, const char* key) {
+static bool required_bool(const md41_model* m, const char* key) {
   bool v = false;
   if (!model_get_bool(m, key, &v)) {
     fprintf(stderr, "ds41: required metadata key is missing: %s\n", key);
@@ -975,8 +983,8 @@ static bool required_bool(const ds41_model* m, const char* key) {
   return v;
 }
 
-static ds41_tensor* required_tensor(const ds41_model* m, const char* name) {
-  ds41_tensor* t = model_find_tensor(m, name);
+static md41_tensor* required_tensor(const md41_model* m, const char* name) {
+  md41_tensor* t = model_find_tensor(m, name);
   if (!t) {
     fprintf(stderr, "ds41: required tensor is missing: %s\n", name);
     throw std::runtime_error("incompatible or invalid DeepSeek artifact");
@@ -984,33 +992,33 @@ static ds41_tensor* required_tensor(const ds41_model* m, const char* name) {
   return t;
 }
 
-static ds41_tensor* tensor_by_namef(const ds41_model* m, const char* fmt,
+static md41_tensor* tensor_by_namef(const md41_model* m, const char* fmt,
                                     uint32_t layer) {
   char name[128];
   int n = snprintf(name, sizeof(name), fmt, layer);
   if (n < 0 || (size_t)n >= sizeof(name))
-    ds41_die("tensor name is too long");
+    md41_die("tensor name is too long");
   return model_find_tensor(m, name);
 }
 
-static ds41_tensor* required_tensorf(const ds41_model* m, const char* fmt,
+static md41_tensor* required_tensorf(const md41_model* m, const char* fmt,
                                      uint32_t layer) {
   char name[128];
   int n = snprintf(name, sizeof(name), fmt, layer);
   if (n < 0 || (size_t)n >= sizeof(name))
-    ds41_die("tensor name is too long");
+    md41_die("tensor name is too long");
   return required_tensor(m, name);
 }
 
-static void tensor_expect_layout(const ds41_tensor* t, uint32_t type,
+static void tensor_expect_layout(const md41_tensor* t, uint32_t type,
                                  uint32_t ndim, uint64_t d0, uint64_t d1,
                                  uint64_t d2) {
   if (!t)
-    ds41_die("internal error: missing tensor while validating layout");
+    md41_die("internal error: missing tensor while validating layout");
   if (t->type != type) {
     fprintf(stderr, "ds41: tensor %.*s has type %s, expected %s\n",
-            (int)t->name.len, t->name.ptr, ds41_tensor_type_name(t->type),
-            ds41_tensor_type_name(type));
+            (int)t->name.len, t->name.ptr, md41_tensor_type_name(t->type),
+            md41_tensor_type_name(type));
     throw std::runtime_error("incompatible or invalid DeepSeek artifact");
   }
   if (t->ndim != ndim) {
@@ -1030,14 +1038,15 @@ static void tensor_expect_layout(const ds41_tensor* t, uint32_t type,
   }
 }
 
-static void tensor_expect_optional(const ds41_tensor* t, uint32_t type,
+static void tensor_expect_optional(const md41_tensor* t, uint32_t type,
                                    uint32_t ndim, uint64_t d0, uint64_t d1,
                                    uint64_t d2) {
   if (t)
     tensor_expect_layout(t, type, ndim, d0, d1, d2);
 }
 
-static bool tensor_is_routed_expert_type(uint32_t type) {
+/* Routed gate and up types the batched FP16 expert kernels take. */
+static bool tensor_is_routed_gate_up_type(uint32_t type) {
   switch (type) {
     case DS41_TENSOR_IQ1_S:
     case DS41_TENSOR_IQ1_M:
@@ -1045,13 +1054,16 @@ static bool tensor_is_routed_expert_type(uint32_t type) {
     case DS41_TENSOR_IQ2_XS:
     case DS41_TENSOR_IQ2_S:
     case DS41_TENSOR_IQ3_XXS:
-    case DS41_TENSOR_IQ3_S:
-    case DS41_TENSOR_Q2_K:
-    case DS41_TENSOR_Q4_K:
+    case DS41_TENSOR_MXFP4:
       return true;
     default:
       return false;
   }
+}
+
+static bool tensor_is_routed_down_type(uint32_t type) {
+  return tensor_is_routed_gate_up_type(type) || type == DS41_TENSOR_IQ3_S ||
+         type == DS41_TENSOR_MXFP4 || type == DS41_TENSOR_Q2_K;
 }
 
 /* Weight types the dense projections may use; the graph dispatches on them. */
@@ -1061,23 +1073,64 @@ static bool tensor_is_dense_type(uint32_t type) {
          type == DS41_TENSOR_F16;
 }
 
-uint64_t ds41_routed_expert_row_bytes(const ds41_tensor* t) {
+uint64_t md41_routed_expert_row_bytes(const md41_tensor* t) {
   const gguf_type_info* info = tensor_type(t->type);
   if (!info || (t->dim[0] % info->block_elems) != 0)
-    ds41_die("routed expert row is not block aligned");
+    md41_die("routed expert row is not block aligned");
   return (t->dim[0] / info->block_elems) * info->block_bytes;
 }
 
-[[noreturn]] static void tensor_reject(const ds41_tensor* t, const char* what) {
+void md41_tensor_take_rank_rows(md41_tensor* t, uint32_t rank,
+                                uint64_t rank0_rows) {
+  const gguf_type_info* info = tensor_type(t->type);
+  const uint64_t rows = t->dim[1];
+  const uint64_t experts = t->ndim == 3 ? t->dim[2] : 1;
+  if (!info || t->dim[0] % info->block_elems != 0 || t->full_rows != 0 ||
+      rank > 1 || t->ndim < 2 || t->ndim > 3 || !experts || rank0_rows == 0 ||
+      rank0_rows >= rows || rows > UINT32_MAX)
+    throw std::runtime_error("ds41: tensor rows do not split over two ranks");
+  const uint64_t row_bytes = (t->dim[0] / info->block_elems) * info->block_bytes;
+  if (rows * row_bytes * experts != t->bytes)
+    throw std::runtime_error("ds41: tensor rows do not split over two ranks");
+  const uint64_t first = rank == 0 ? 0 : rank0_rows;
+  const uint64_t taken = rank == 0 ? rank0_rows : rows - rank0_rows;
+  t->abs_offset += first * row_bytes;
+  t->rel_offset += first * row_bytes;
+  t->full_rows = static_cast<uint32_t>(rows);
+  t->first_row = static_cast<uint32_t>(first);
+  t->dim[1] = taken;
+  t->elements = t->elements / rows * taken;
+  t->bytes = taken * row_bytes * experts;
+}
+
+/* Narrows every split weight (md41_tp_split) to TP2 rank `rank`'s rows. */
+static void weights_take_rank(md41_weights* w, uint32_t rank) {
+  using split = md41_tp_split;
+  for (md41_layer_weights& l : w->layer) {
+    md41_tensor_take_rank_rows(l.attn_q_b, rank,
+                               (uint64_t)split::kHeads * DS41_N_HEAD_DIM);
+    md41_tensor_take_rank_rows(l.attn_output_a, rank, split::kOutputARows);
+    md41_tensor_take_rank_rows(l.attn_output_b, rank, split::kDimRows);
+    md41_tensor_take_rank_rows(l.ffn_gate_exps, rank, split::kRoutedRows);
+    md41_tensor_take_rank_rows(l.ffn_up_exps, rank, split::kRoutedRows);
+    md41_tensor_take_rank_rows(l.ffn_down_exps, rank, split::kDimRows);
+    md41_tensor_take_rank_rows(l.ffn_gate_shexp, rank, split::kSharedRows);
+    md41_tensor_take_rank_rows(l.ffn_up_shexp, rank, split::kSharedRows);
+    md41_tensor_take_rank_rows(l.ffn_down_shexp, rank, split::kDimRows);
+  }
+  md41_tensor_take_rank_rows(w->output, rank, split::kVocabRows);
+}
+
+[[noreturn]] static void tensor_reject(const md41_tensor* t, const char* what) {
   fprintf(stderr, "ds41: tensor %.*s %s\n", (int)t->name.len, t->name.ptr,
           what);
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
-static void tensor_expect_dims(const ds41_tensor* t, uint32_t ndim, uint64_t d0,
+static void tensor_expect_dims(const md41_tensor* t, uint32_t ndim, uint64_t d0,
                                uint64_t d1, uint64_t d2) {
   if (!t)
-    ds41_die("internal error: missing tensor while validating layout");
+    md41_die("internal error: missing tensor while validating layout");
   if (t->ndim != ndim)
     tensor_reject(t, "has the wrong number of dimensions");
   const uint64_t want[3] = {d0, d1, d2};
@@ -1093,34 +1146,36 @@ static void tensor_expect_dims(const ds41_tensor* t, uint32_t ndim, uint64_t d0,
   }
 }
 
-static void tensor_expect(const ds41_tensor* t, uint32_t type, uint32_t ndim,
+static void tensor_expect(const md41_tensor* t, uint32_t type, uint32_t ndim,
                           uint64_t d0, uint64_t d1 = 0, uint64_t d2 = 0) {
   tensor_expect_dims(t, ndim, d0, d1, d2);
   if (t->type != type) {
     fprintf(stderr, "ds41: tensor %.*s has type %s, expected %s\n",
-            (int)t->name.len, t->name.ptr, ds41_tensor_type_name(t->type),
-            ds41_tensor_type_name(type));
+            (int)t->name.len, t->name.ptr, md41_tensor_type_name(t->type),
+            md41_tensor_type_name(type));
     throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
   }
 }
 
-static void tensor_expect_dense(const ds41_tensor* t, uint32_t ndim,
+static void tensor_expect_dense(const md41_tensor* t, uint32_t ndim,
                                 uint64_t d0, uint64_t d1, uint64_t d2 = 0) {
   tensor_expect_dims(t, ndim, d0, d1, d2);
   if (!tensor_is_dense_type(t->type))
     tensor_reject(t, "has an unsupported dense weight type");
 }
 
-static void tensor_expect_routed_expert(const ds41_tensor* t, uint64_t d0,
-                                        uint64_t d1, uint64_t experts) {
+static void tensor_expect_routed_expert(const md41_tensor* t, uint64_t d0,
+                                        uint64_t d1, uint64_t experts,
+                                        bool down) {
   tensor_expect_dims(t, 3, d0, d1, experts);
-  if (!tensor_is_routed_expert_type(t->type))
+  if (!(down ? tensor_is_routed_down_type(t->type)
+             : tensor_is_routed_gate_up_type(t->type)))
     tensor_reject(t, "has an unsupported routed expert type");
 }
 
 /* Verify every tensor type and dimension the V4.1 graph uses. After this,
  * inference code relies on the fixed constants and the per-tensor types. */
-static void weights_validate_layout(const ds41_weights* w) {
+static void weights_validate_layout(const md41_weights* w) {
   const uint64_t hc_dim = (uint64_t)DS41_N_EMBD * DS41_N_HC;
   const uint64_t hc_mix_dim = 2u * DS41_N_HC + (uint64_t)DS41_N_HC * DS41_N_HC;
   const uint64_t q_dim = (uint64_t)DS41_N_HEAD * DS41_N_HEAD_DIM;
@@ -1137,8 +1192,8 @@ static void weights_validate_layout(const ds41_weights* w) {
   tensor_expect_dense(w->output, 2, DS41_N_EMBD, DS41_N_VOCAB);
 
   for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
-    const ds41_layer_weights* l = &w->layer[il];
-    const uint32_t ratio = ds41_layer_compress_ratio(il);
+    const md41_layer_weights* l = &w->layer[il];
+    const uint32_t ratio = md41_expected_layer_compress_ratio(il);
 
     tensor_expect(l->hc_attn_fn, DS41_TENSOR_F32, 2, hc_dim, hc_mix_dim);
     tensor_expect(l->hc_attn_scale, DS41_TENSOR_F32, 1, 3);
@@ -1153,30 +1208,28 @@ static void weights_validate_layout(const ds41_weights* w) {
     tensor_expect_dense(l->attn_output_a, 2, group_dim, out_low_dim);
     tensor_expect_dense(l->attn_output_b, 2, out_low_dim, DS41_N_EMBD);
 
-    if (ds41_layer_is_kv_source(il)) {
-      tensor_expect(l->attn_compressor_kv, DS41_TENSOR_BF16, 2, DS41_N_EMBD,
-                    DS41_N_HEAD_DIM);
+    if (md41_layer_is_kv_source(il)) {
+      tensor_expect_dense(l->attn_compressor_kv, 2, DS41_N_EMBD,
+                          DS41_N_HEAD_DIM);
       tensor_expect(l->attn_compressor_norm, DS41_TENSOR_F32, 1,
                     DS41_N_HEAD_DIM);
       if (ratio > 1) {
-        tensor_expect(l->attn_compressor_gate, DS41_TENSOR_BF16, 2, DS41_N_EMBD,
-                      DS41_N_HEAD_DIM);
+        tensor_expect_dense(l->attn_compressor_gate, 2, DS41_N_EMBD,
+                            DS41_N_HEAD_DIM);
       } else if (l->attn_compressor_gate) {
         tensor_reject(l->attn_compressor_gate,
                       "is unexpected on a ratio-1 layer");
       }
-      tensor_expect(l->indexer_attn_k, DS41_TENSOR_BF16, 2, DS41_N_HEAD_DIM,
-                    DS41_N_INDEXER_HEAD_DIM);
+      tensor_expect_dense(l->indexer_attn_k, 2, DS41_N_HEAD_DIM,
+                          DS41_N_INDEXER_HEAD_DIM);
       tensor_expect(l->indexer_k_norm, DS41_TENSOR_F32, 1,
                     DS41_N_INDEXER_HEAD_DIM);
     }
-    if (ds41_layer_is_index_source(il)) {
-      tensor_expect(l->indexer_attn_q_b, DS41_TENSOR_BF16, 2, DS41_N_LORA_Q,
-                    index_q_dim);
-      tensor_expect(l->indexer_proj, DS41_TENSOR_BF16, 2, DS41_N_EMBD,
-                    DS41_N_INDEXER_HEAD);
+    if (md41_layer_is_index_source(il)) {
+      tensor_expect_dense(l->indexer_attn_q_b, 2, DS41_N_LORA_Q, index_q_dim);
+      tensor_expect_dense(l->indexer_proj, 2, DS41_N_EMBD, DS41_N_INDEXER_HEAD);
     }
-    if (ds41_layer_engram_slot(il) >= 0) {
+    if (md41_layer_engram_slot(il) >= 0) {
       tensor_expect(l->engram_gate, DS41_TENSOR_F32, 2, DS41_N_EMBD,
                     DS41_N_HC);
       tensor_expect_dense(l->engram_kv, 2, engram_in, engram_out);
@@ -1193,9 +1246,9 @@ static void weights_validate_layout(const ds41_weights* w) {
       tensor_reject(l->ffn_gate_inp, "has an unsupported router type");
     tensor_expect(l->ffn_exp_probs_b, DS41_TENSOR_F32, 1, w->n_expert);
     tensor_expect(l->ffn_exp_probs_b_vl, DS41_TENSOR_F32, 1, w->n_expert);
-    tensor_expect_routed_expert(l->ffn_gate_exps, DS41_N_EMBD, DS41_N_FF_EXP, w->n_expert);
-    tensor_expect_routed_expert(l->ffn_up_exps, DS41_N_EMBD, DS41_N_FF_EXP, w->n_expert);
-    tensor_expect_routed_expert(l->ffn_down_exps, DS41_N_FF_EXP, DS41_N_EMBD, w->n_expert);
+    tensor_expect_routed_expert(l->ffn_gate_exps, DS41_N_EMBD, DS41_N_FF_EXP, w->n_expert, false);
+    tensor_expect_routed_expert(l->ffn_up_exps, DS41_N_EMBD, DS41_N_FF_EXP, w->n_expert, false);
+    tensor_expect_routed_expert(l->ffn_down_exps, DS41_N_FF_EXP, DS41_N_EMBD, w->n_expert, true);
     if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
       fprintf(stderr,
               "ds41: routed gate/up experts use different quant types in layer "
@@ -1236,11 +1289,11 @@ static void config_expect_bool(const char* name, bool got, bool expected) {
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
-static std::string required_string(const ds41_model* m, const char* key) {
-  ds41_kv* kv = model_find_kv(m, key);
-  ds41_str value{};
+static std::string required_string(const md41_model* m, const char* key) {
+  md41_kv* kv = model_find_kv(m, key);
+  md41_str value{};
   if (kv && kv->type == GGUF_VALUE_STRING) {
-    ds41_cursor c = cursor_at(m, kv->value_pos);
+    md41_cursor c = cursor_at(m, kv->value_pos);
     if (cursor_string(&c, &value))
       return std::string(value.ptr, value.len);
   }
@@ -1250,10 +1303,10 @@ static std::string required_string(const ds41_model* m, const char* key) {
 
 /* Read an integer array (u32/i32/u64/i64) and require it to equal `want`,
  * optionally followed by zeros up to its length. */
-static void config_expect_int_array(const ds41_model* m, const char* key,
+static void config_expect_int_array(const md41_model* m, const char* key,
                                     const uint64_t* want, uint32_t count,
                                     bool zero_tail, uint32_t* out = nullptr) {
-  ds41_array_ref arr;
+  md41_array_ref arr;
   if (!model_get_array(m, key, &arr) || scalar_value_size(arr.type) == 0 ||
       arr.type == GGUF_VALUE_FLOAT32 || arr.type == GGUF_VALUE_FLOAT64 ||
       arr.len < count || (!zero_tail && arr.len != count)) {
@@ -1263,14 +1316,14 @@ static void config_expect_int_array(const ds41_model* m, const char* key,
         key);
     throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
   }
-  ds41_cursor c = cursor_at(m, arr.data_pos);
+  md41_cursor c = cursor_at(m, arr.data_pos);
   const uint64_t width = scalar_value_size(arr.type);
   for (uint64_t i = 0; i < arr.len; i++) {
     uint64_t raw = 0;
     if (!cursor_read(&c, &raw, width))
-      ds41_die(c.error);
+      md41_die(c.error);
     if (width == 4 && arr.type == GGUF_VALUE_INT32 && (int32_t)raw < 0)
-      ds41_die("negative metadata value");
+      md41_die("negative metadata value");
     const uint64_t expected = i < count ? want[i] : 0;
     if (raw != expected) {
       fprintf(stderr,
@@ -1285,9 +1338,9 @@ static void config_expect_int_array(const ds41_model* m, const char* key,
   }
 }
 
-static void config_expect_f32_array(const ds41_model* m, const char* key,
+static void config_expect_f32_array(const md41_model* m, const char* key,
                                     float want) {
-  ds41_array_ref arr;
+  md41_array_ref arr;
   if (!model_get_array(m, key, &arr) ||
       (arr.type != GGUF_VALUE_FLOAT32 && arr.type != GGUF_VALUE_FLOAT64) ||
       arr.len < DS41_N_LAYER) {
@@ -1295,16 +1348,16 @@ static void config_expect_f32_array(const ds41_model* m, const char* key,
             key);
     throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
   }
-  ds41_cursor c = cursor_at(m, arr.data_pos);
+  md41_cursor c = cursor_at(m, arr.data_pos);
   for (uint32_t i = 0; i < DS41_N_LAYER; i++) {
     float got = 0.0f;
     if (arr.type == GGUF_VALUE_FLOAT32) {
       if (!cursor_read(&c, &got, sizeof(got)))
-        ds41_die(c.error);
+        md41_die(c.error);
     } else {
       double v = 0.0;
       if (!cursor_read(&c, &v, sizeof(v)))
-        ds41_die(c.error);
+        md41_die(c.error);
       got = (float)v;
     }
     config_expect_f32(key, got, want);
@@ -1312,9 +1365,9 @@ static void config_expect_f32_array(const ds41_model* m, const char* key,
 }
 
 /* Validate every metadata value that affects V4.1 semantics. */
-static void config_validate_model(const ds41_model* m) {
+static void config_validate_model(const md41_model* m) {
   if (required_string(m, "general.architecture") != "deepseek41") {
-    ds41_die("model architecture is not deepseek41");
+    md41_die("model architecture is not deepseek41");
   }
   struct U32Key {
     const char* key;
@@ -1372,7 +1425,7 @@ static void config_validate_model(const ds41_model* m) {
 
   uint64_t ratios[DS41_N_LAYER];
   for (uint32_t il = 0; il < DS41_N_LAYER; il++)
-    ratios[il] = ds41_expected_layer_compress_ratio(il);
+    ratios[il] = md41_expected_layer_compress_ratio(il);
   config_expect_int_array(m, "deepseek41.attention.compress_ratios", ratios,
                           DS41_N_LAYER, true, g_ds41_compress_ratios);
   uint64_t list[DS41_N_INDEX_SOURCE];
@@ -1397,7 +1450,7 @@ static void config_validate_model(const ds41_model* m) {
   model_get_u64(m, "deepseek41.rope.scaling.original_context_length",
                 &rope_orig_ctx);
   if (rope_orig_ctx != DS41_ROPE_ORIG_CTX)
-    ds41_die("unexpected rope.scaling.original_context_length");
+    md41_die("unexpected rope.scaling.original_context_length");
   config_expect_f32("rope.freq_base",
                     required_f32(m, "deepseek41.rope.freq_base"),
                     DS41_ROPE_FREQ_BASE);
@@ -1427,9 +1480,9 @@ static void config_validate_model(const ds41_model* m) {
 }
 
 /* Read an integer array metadata value of exactly `count` entries. */
-static void required_int_array(const ds41_model* m, const char* key,
+static void required_int_array(const md41_model* m, const char* key,
                                int64_t* out, uint64_t count) {
-  ds41_array_ref arr;
+  md41_array_ref arr;
   const bool found = model_get_array(m, key, &arr);
   const uint64_t width = found ? scalar_value_size(arr.type) : 0;
   if (width == 0 || arr.type == GGUF_VALUE_FLOAT32 ||
@@ -1440,18 +1493,18 @@ static void required_int_array(const ds41_model* m, const char* key,
         key);
     throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
   }
-  ds41_cursor c = cursor_at(m, arr.data_pos);
+  md41_cursor c = cursor_at(m, arr.data_pos);
   for (uint64_t i = 0; i < count; i++) {
     uint64_t raw = 0;
     if (!cursor_read(&c, &raw, width))
-      ds41_die(c.error);
+      md41_die(c.error);
     out[i] = arr.type == GGUF_VALUE_INT32 ? (int64_t)(int32_t)raw : (int64_t)raw;
   }
 }
 
 /* The Engram n-gram hash constants: token map, per-head bucket counts and
  * absolute table offsets, and the per-layer odd multipliers. */
-static void engram_constants_load(ds41_weights* w, const ds41_model* m) {
+static void engram_constants_load(md41_weights* w, const md41_model* m) {
   static_assert(DS41_N_ENGRAM_LAYER * DS41_ENGRAM_COLS >=
                 DS41_N_ENGRAM_LAYER * DS41_ENGRAM_MAX_NGRAM);
   std::vector<int64_t> values(DS41_N_VOCAB);
@@ -1460,12 +1513,12 @@ static void engram_constants_load(ds41_weights* w, const ds41_model* m) {
   int64_t top = -1;
   for (uint32_t i = 0; i < DS41_N_VOCAB; i++) {
     if (values[i] < 0 || values[i] >= DS41_ENGRAM_COMPRESSED_VOCAB)
-      ds41_die("deepseek41.engram.token_map is outside the compressed vocabulary");
+      md41_die("deepseek41.engram.token_map is outside the compressed vocabulary");
     w->engram_token_map[i] = (int32_t)values[i];
     top = std::max(top, values[i]);
   }
   if (top + 1 != DS41_ENGRAM_COMPRESSED_VOCAB)
-    ds41_die("deepseek41.engram.token_map does not cover the compressed vocabulary");
+    md41_die("deepseek41.engram.token_map does not cover the compressed vocabulary");
 
   constexpr uint32_t heads = DS41_N_ENGRAM_LAYER * DS41_ENGRAM_COLS;
   required_int_array(m, "deepseek41.ple.head_vocab_sizes", w->engram_head_vocab,
@@ -1475,7 +1528,7 @@ static void engram_constants_load(ds41_weights* w, const ds41_model* m) {
   int64_t row = 0;
   for (uint32_t i = 0; i < heads; i++) {
     if (w->engram_head_vocab[i] <= 0 || w->engram_head_offsets[i] != row)
-      ds41_die("deepseek41.ple.head_offsets do not follow head_vocab_sizes");
+      md41_die("deepseek41.ple.head_offsets do not follow head_vocab_sizes");
     row += w->engram_head_vocab[i];
   }
   required_int_array(m, "deepseek41.ple.layer_multipliers",
@@ -1483,19 +1536,20 @@ static void engram_constants_load(ds41_weights* w, const ds41_model* m) {
                      DS41_N_ENGRAM_LAYER * DS41_ENGRAM_MAX_NGRAM);
   for (int64_t multiplier : w->engram_multipliers)
     if (multiplier <= 0 || multiplier % 2 == 0)
-      ds41_die("deepseek41.ple.layer_multipliers must be odd and positive");
+      md41_die("deepseek41.ple.layer_multipliers must be odd and positive");
 }
 
 /* Bind tensor names once into the fixed V4.1 layer layout. */
-static void weights_bind(ds41_weights* w, const ds41_model* m) {
+void md41_weights_bind_tensors(md41_weights* w, const md41_model* m,
+                               uint32_t n_expert) {
   memset(w, 0, sizeof(*w));
-  w->n_expert = required_u32(m, "deepseek41.expert_count");
+  w->n_expert = n_expert;
   w->token_embd = required_tensor(m, "token_embd.weight");
   w->output_norm = required_tensor(m, "output_norm.weight");
   w->output = required_tensor(m, "output.weight");
 
   for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
-    ds41_layer_weights* l = &w->layer[il];
+    md41_layer_weights* l = &w->layer[il];
     l->hc_attn_fn = required_tensorf(m, "blk.%u.hc_attn_fn.weight", il);
     l->hc_attn_scale = required_tensorf(m, "blk.%u.hc_attn_scale.weight", il);
     l->hc_attn_base = required_tensorf(m, "blk.%u.hc_attn_base.weight", il);
@@ -1508,7 +1562,7 @@ static void weights_bind(ds41_weights* w, const ds41_model* m) {
     l->attn_sinks = required_tensorf(m, "blk.%u.attn_sinks.weight", il);
     l->attn_output_a = required_tensorf(m, "blk.%u.attn_output_a.weight", il);
     l->attn_output_b = required_tensorf(m, "blk.%u.attn_output_b.weight", il);
-    if (ds41_layer_is_kv_source(il)) {
+    if (md41_layer_is_kv_source(il)) {
       l->attn_compressor_kv =
           required_tensorf(m, "blk.%u.attn_compressor_kv.weight", il);
       l->attn_compressor_norm =
@@ -1520,12 +1574,12 @@ static void weights_bind(ds41_weights* w, const ds41_model* m) {
       l->indexer_k_norm =
           required_tensorf(m, "blk.%u.indexer.k_norm.weight", il);
     }
-    if (ds41_layer_is_index_source(il)) {
+    if (md41_layer_is_index_source(il)) {
       l->indexer_attn_q_b =
           required_tensorf(m, "blk.%u.indexer.attn_q_b.weight", il);
       l->indexer_proj = required_tensorf(m, "blk.%u.indexer.proj.weight", il);
     }
-    if (ds41_layer_engram_slot(il) >= 0) {
+    if (md41_layer_engram_slot(il) >= 0) {
       l->engram_gate = required_tensorf(m, "blk.%u.engram_gate.weight", il);
       l->engram_kv = required_tensorf(m, "blk.%u.engram_kv.weight", il);
     }
@@ -1545,10 +1599,14 @@ static void weights_bind(ds41_weights* w, const ds41_model* m) {
     l->ffn_down_shexp = required_tensorf(m, "blk.%u.ffn_down_shexp.weight", il);
   }
   weights_validate_layout(w);
+}
+
+static void weights_bind(md41_weights* w, const md41_model* m) {
+  md41_weights_bind_tensors(w, m, required_u32(m, "deepseek41.expert_count"));
   engram_constants_load(w, m);
 }
 
-static void weights_free(ds41_weights* w) {
+static void weights_free(md41_weights* w) {
   if (w)
     memset(w, 0, sizeof(*w));
 }
@@ -1564,8 +1622,8 @@ static void weights_free(ds41_weights* w) {
  * to F32 at upload.
  */
 
-static void dspark_bind(ds41_dspark_model* d, ds41_dspark_tensor* dst,
-                        const ds41_tensor* t, uint32_t k, uint64_t rows) {
+static void dspark_bind(md41_dspark_model* d, md41_dspark_tensor* dst,
+                        const md41_tensor* t, uint32_t k, uint64_t rows) {
   if (t->dim[0] != k || t->elements != (uint64_t)k * rows) {
     fprintf(stderr, "ds41: DSpark tensor %.*s has an unexpected shape\n",
             (int)t->name.len, t->name.ptr);
@@ -1577,13 +1635,13 @@ static void dspark_bind(ds41_dspark_model* d, ds41_dspark_tensor* dst,
   d->sources.push_back({dst, t});
 }
 
-static void dspark_open(ds41_dspark_model* d, const char* path) {
-  ds41_model* m = &d->file;
+static void dspark_open(md41_dspark_model* d, const char* path) {
+  md41_model* m = &d->file;
   model_open(m, model_shard_paths(path));
   const std::string arch = required_string(m, "general.architecture");
   const bool lucebox = arch == "deepseek41-dflash-draft";
   if (arch != "dflash" && !lucebox)
-    ds41_die("DSpark drafter architecture is not dflash");
+    md41_die("DSpark drafter architecture is not dflash");
   const auto key = [&](const char* name) { return arch + "." + name; };
   config_expect_u32("dspark block_count",
                     required_u32(m, key("block_count").c_str()),
@@ -1625,8 +1683,8 @@ static void dspark_open(ds41_dspark_model* d, const char* path) {
   const uint32_t q_dim = DS41_N_HEAD * DS41_N_HEAD_DIM;
   const uint32_t mixes = 2 * DS41_N_HC + DS41_N_HC * DS41_N_HC;
   for (uint32_t s = 0; s < DS41_DSPARK_STAGES; s++) {
-    ds41_dspark_stage* st = &d->stage[s];
-    const auto bind = [&](ds41_dspark_tensor* dst, const char* fmt, uint32_t k,
+    md41_dspark_stage* st = &d->stage[s];
+    const auto bind = [&](md41_dspark_tensor* dst, const char* fmt, uint32_t k,
                           uint64_t rows) {
       dspark_bind(d, dst, required_tensorf(m, fmt, s), k, rows);
     };
@@ -1660,7 +1718,7 @@ static void dspark_open(ds41_dspark_model* d, const char* path) {
     bind(&st->down_exps, "blk.%u.ffn_down_exps.weight", DS41_N_FF_EXP,
          (uint64_t)dim * DS41_DSPARK_EXPERTS);
   }
-  const auto bind = [&](ds41_dspark_tensor* dst, const char* name, uint32_t k,
+  const auto bind = [&](md41_dspark_tensor* dst, const char* name, uint32_t k,
                         uint64_t rows) {
     dspark_bind(d, dst, required_tensor(m, name), k, rows);
   };
@@ -1676,37 +1734,46 @@ static void dspark_open(ds41_dspark_model* d, const char* path) {
        DS41_DSPARK_MARKOV_RANK, DS41_N_VOCAB);
   // The acceptance head is optional: hidden then Markov-rank inputs. Unsloth
   // names it conf_proj.
-  const ds41_tensor* conf =
+  const md41_tensor* conf =
       lucebox ? model_find_tensor(m, "dflash.dspark.confidence.weight")
               : model_find_tensor(m, "conf_proj.weight");
   if (!lucebox && !conf)
     conf = model_find_tensor(m, "confidence_head.proj.weight");
-  if (const ds41_tensor* w = conf) {
+  if (const md41_tensor* w = conf) {
     dspark_bind(d, &d->confidence, w, dim + DS41_DSPARK_MARKOV_RANK, 1);
-    if (const ds41_tensor* b =
+    if (const md41_tensor* b =
             model_find_tensor(m, "dflash.dspark.confidence.bias"))
       dspark_bind(d, &d->confidence_bias, b, 1, 1);
   }
 }
 
-/* Free CMA pages count as available memory but only hold movable pages, so
- * the resident weights and every later GPU allocation must fit beside them.
- * The kernel's KHO scratch area (Ubuntu 26.04) can make that several GiB. */
+/* CMA pages count as available memory, free or holding page cache, but only
+ * hold movable pages, so the resident weights and every later GPU allocation
+ * must fit beside them. The kernel's KHO scratch area (Ubuntu 26.04) can make
+ * that several GiB. It is CMA that CmaTotal leaves out, so Gufo learns its
+ * size only from the free CMA pages it sees: page cache that fills it before
+ * the load counts as available until reclaim frees it (#2096). */
 static void warn_free_cma(void) {
   FILE* f = fopen("/proc/meminfo", "r");
   if (!f) return;
   char line[256];
-  unsigned long long cma_kib = 0;
-  while (fgets(line, sizeof(line), f))
-    if (sscanf(line, "CmaFree: %llu kB", &cma_kib) == 1) break;
+  unsigned long long cma_kib = 0, cma_total_kib = 0, value = 0;
+  while (fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "CmaFree: %llu kB", &value) == 1) cma_kib = value;
+    else if (sscanf(line, "CmaTotal: %llu kB", &value) == 1) cma_total_kib = value;
+  }
   fclose(f);
-  if (cma_kib < (1ull << 20)) return;
+  const bool kho = cma_kib > cma_total_kib;
+  if (cma_kib < (1ull << 20) && !kho) return;
   gufo::server::Logger::LogFormatted(
       gufo::server::LogLevel::kWarn, "ds41",
       "%.2f GiB of the available memory is free CMA (CmaFree in /proc/meminfo), which GPU memory cannot use; "
-      "the resident model and its sessions need that memory. If it is the kernel's KHO scratch area "
-      "(Ubuntu 26.04), boot with kho=off",
-      (double)cma_kib / 1048576.0);
+      "the resident model and its sessions need that memory.%s",
+      (double)cma_kib / 1048576.0,
+      kho ? " CmaFree exceeds CmaTotal: the kernel's KHO scratch area (Ubuntu 26.04), whose pages that hold "
+            "page cache also count as available until reclaim frees them. Unless the host uses kexec "
+            "handover, boot with kho=off"
+          : "");
 }
 
 /* =========================================================================
@@ -1719,10 +1786,11 @@ static void warn_free_cma(void) {
  * access pattern is random so read-ahead does not fill memory.
  */
 
-static void engram_open(ds41_engram_tables* e, const ds41_weights* w,
-                        const ds41_model* backbone, const std::string& path) {
+static void engram_open(md41_engram_tables* e, const md41_weights* w,
+                        const md41_model* backbone, const std::string& path,
+                        uint32_t engram_index) {
   model_open(&e->file, {path});
-  const ds41_model* m = &e->file;
+  const md41_model* m = &e->file;
   /* The Engram file has no architecture of its own; it belongs to the build
    * through the split bookkeeping and the bucket counts of the hash. */
   if (m->n_tensors != 1 ||
@@ -1738,54 +1806,86 @@ static void engram_open(ds41_engram_tables* e, const ds41_weights* w,
   /* A build may link the Engram file another build published (they share
    * one table), whose split header names its own position; say so. */
   uint32_t engram_no = 0, engram_count = 0;
-  const uint32_t backbone_count = backbone->n_shards + 1;
+  const uint32_t build_count = backbone->n_shards + 1;
   if (model_get_u32(m, "split.no", &engram_no) &&
       model_get_u32(m, "split.count", &engram_count) &&
-      (engram_count != backbone_count || engram_no + 1 != backbone_count))
+      (engram_count != build_count || engram_no != engram_index))
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kWarn, "ds41",
         "Engram %s is labelled shard %u of %u but serves as shard %u of %u of "
         "this build (a table shared with another build)",
-        path.c_str(), engram_no + 1, engram_count, backbone_count,
-        backbone_count);
-  ds41_tensor* t = required_tensor(m, "per_layer_token_embd.weight");
+        path.c_str(), engram_no + 1, engram_count, engram_index + 1,
+        build_count);
+  md41_tensor* t = required_tensor(m, "per_layer_token_embd.weight");
   tensor_expect_dims(t, 2, DS41_ENGRAM_HEAD_DIM, (uint64_t)rows, 0);
   if (t->type != DS41_TENSOR_IQ4_NL && t->type != DS41_TENSOR_Q5_K &&
       t->type != DS41_TENSOR_Q8_0 && t->type != DS41_TENSOR_MXFP8)
     tensor_reject(t, "has an unsupported Engram row type");
   e->table = t;
   e->row_bytes = t->bytes / (uint64_t)rows;
-  for (uint32_t i = 0; i < m->n_shards; i++) {
+  /* 256 MiB holds about 1.45M Q5_K rows: the distinct rows of some eight
+   * long prompts, while costing the expert cache little. Allocated at load,
+   * so the expert cache sizes around it. */
+  e->rows = new EngramRowCache(256ull << 20, e->row_bytes);
+#if defined(__linux__)
+  /* Rows are read with positioned reads; without the hint each read would
+   * pull in read-ahead the next row does not use. */
+  for (uint32_t i = 0; i < m->n_shards; i++)
     (void)posix_fadvise(m->shard_fd[i], 0, 0, POSIX_FADV_RANDOM);
-    (void)madvise((void*)(m->map + m->shard_offset[i]),
-                  (size_t)m->shard_size[i], MADV_RANDOM);
+#endif
+}
+
+/* The index of a split build's Engram file: the shard holding one tensor
+ * (the table), found from the GGUF headers because builds place it
+ * differently: last in UD-IQ2_XXS, before a last shard of dense tensors in
+ * UD-Q4_K_XL. A linked table keeps its own split header, so the files, not
+ * their labels, decide. Without such a shard, the last; engram_open then
+ * reports what it found. */
+static size_t engram_shard_index(const std::vector<std::string>& paths) {
+  size_t index = paths.size() - 1;
+  for (size_t i = 1; i < paths.size(); ++i) {
+    uint8_t head[16];  // magic, version, tensor count (little-endian)
+    const gufo::platform::PlatformFile f =
+        gufo::platform::OpenReadFile(paths[i]);
+    const bool read = gufo::platform::FileValid(f) &&
+                      gufo::platform::ReadFileAt(f, head, sizeof(head), 0) ==
+                          sizeof(head);
+    if (gufo::platform::FileValid(f))
+      gufo::platform::CloseFile(f);
+    uint64_t n_tensors = 0;
+    if (read)
+      memcpy(&n_tensors, head + 8, sizeof(n_tensors));
+    if (read && n_tensors == 1)
+      index = i;
   }
+  return index;
 }
 
 /* Builds published before the llama.cpp layout name the Engram file in
  * their metadata and use the old key names. */
-static void require_current_layout(const ds41_model* m, const char* path) {
+static void require_current_layout(const md41_model* m, const char* path) {
   if (model_find_kv(m, "deepseek41.engram.file") == nullptr &&
       model_find_kv(m, "deepseek41.attention.kv_source_layers") != nullptr)
     return;
   fprintf(stderr,
           "ds41: %s uses the GGUF layout ISTA-DASLab published before "
           "2026-10-27. Convert it with convert_ds41_upstream.py from the model "
-          "repository (README_DEEPSEEK.md)\n",
+          "repository\n",
           path);
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
-static void engram_close(ds41_engram_tables* e) {
+static void engram_close(md41_engram_tables* e) {
   if (!e)
     return;
+  delete e->rows;
   model_close(&e->file);
   free(e);
 }
 
 /* Bytes of the tensors uploaded to the device; nothing in the Engram file is
  * resident. */
-static uint64_t model_resident_bytes(const ds41_model* m, const ds41_weights* weights = nullptr,
+static uint64_t model_resident_bytes(const md41_model* m, const md41_weights* weights = nullptr,
                                      bool streaming = false) {
   uint64_t bytes = 0;
   for (uint64_t i = 0; i < m->n_tensors; i++)
@@ -1794,11 +1894,11 @@ static uint64_t model_resident_bytes(const ds41_model* m, const ds41_weights* we
   return bytes;
 }
 
-/* Match ds41_dspark_upload's widened F16 allocation for the placement plan. */
-static uint64_t dspark_resident_bytes(const ds41_dspark_model* dspark) {
+/* Match md41_dspark_upload's widened F16 allocation for the placement plan. */
+static uint64_t dspark_resident_bytes(const md41_dspark_model* dspark) {
   if (!dspark) return 0;
   uint64_t total = 0;
-  for (const ds41_dspark_source& source : dspark->sources) {
+  for (const md41_dspark_source& source : dspark->sources) {
     const bool widen = source.src->type == DS41_TENSOR_F16 && source.dst != &dspark->markov_w1 &&
                        source.dst != &dspark->markov_w2;
     const bool q4_w2 = source.dst == &dspark->markov_w2 &&
@@ -1817,208 +1917,110 @@ static uint64_t dspark_resident_bytes(const ds41_dspark_model* dspark) {
   return total;
 }
 
-static void ds41_release_instance_lock(void) {
-  if (g_ds41_lock_fd >= 0) {
-    close(g_ds41_lock_fd);
-    g_ds41_lock_fd = -1;
+/* GPU memory at ready beside the counted buffers and the expert cache: the
+ * runtime's own, the transfer streams, the page tables of the store and small
+ * tables. Measured: 580 and 587 MiB with two builds on two machines. */
+static constexpr uint64_t kRuntimeBytes = 585ull << 20;
+
+/* Reports what the load will hold beside the streamed experts, before the
+ * first weight is on the device. `resident`: the model's weights. The expert
+ * cache takes what is free then and makes itself fit, and a whole model is
+ * loaded only where it fits. So the need has no error, nothing warns, and the
+ * cache is the difference between this and the memory held. */
+static void announce_need(md41_engine* e, const md41_engine_options& opt,
+                          uint64_t resident, bool streaming) {
+  if (opt.context == 0) return;
+  gufo::hip::LoadCount count;
+  if (!md41_decoder_count(e, opt.context, streaming, count)) return;
+  uint64_t weights = resident + opt.beside_bytes;
+  if (e->dspark) {
+    weights += dspark_resident_bytes(e->dspark) + (e->tp ? md41_dspark_head_bytes(e) : 0);
+    md41_dspark_count(count);
   }
+  const uint64_t sessions = std::max(1u, opt.sessions);
+  const uint64_t stages = streaming ? md41_expert_store_stage_bytes(e->model, e->weights) : 0;
+  gufo::ext::AnnounceNeed(
+      {.weight_bytes = weights,
+       .buffer_bytes = count.buffers.bytes() + stages + kRuntimeBytes,
+       .state_bytes = sessions * count.state.bytes(),
+       .host_bytes = count.buffers.host_bytes() + sessions * count.state.host_bytes()});
 }
 
-/* Refuse to start a second ds4 process.  The model can map tens of GiB, so a
- * stale accidental second run is more dangerous than a normal CLI error. */
-static void ds41_acquire_instance_lock(void) {
-  const char* path = getenv("DS41_LOCK_FILE");
-  if (!path || !path[0])
-    path = "/tmp/ds4.lock";
-
-  const int fd = open(path, O_RDWR | O_CREAT, 0600);
-  if (fd < 0) {
-    fprintf(stderr, "ds41: failed to open lock file %s: %s\n", path,
-            strerror(errno));
-    throw std::runtime_error("DeepSeek instance lock unavailable");
-  }
-  (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-
-  if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-    if (errno == EWOULDBLOCK) {
-      char buf[64];
-      const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-      long owner = -1;
-      if (n > 0) {
-        buf[n] = '\0';
-        char* end = NULL;
-        owner = strtol(buf, &end, 10);
-      }
-      if (owner > 0) {
-        fprintf(stderr,
-                "ds41: another ds4 process is already running (pid %ld); "
-                "refusing to start\n",
-                owner);
-      } else {
-        fprintf(stderr,
-                "ds41: another ds4 process is already running; refusing to "
-                "start\n");
-      }
-      close(fd);
-      throw std::runtime_error("DeepSeek instance lock unavailable");
-    }
-    fprintf(stderr, "ds41: failed to lock %s: %s\n", path, strerror(errno));
-    close(fd);
-    throw std::runtime_error("DeepSeek instance lock unavailable");
-  }
-
-  if (ftruncate(fd, 0) != 0) {
-    fprintf(stderr, "ds41: failed to truncate lock file %s: %s\n", path,
-            strerror(errno));
-    close(fd);
-    throw std::runtime_error("DeepSeek instance lock unavailable");
-  }
-  dprintf(fd, "%ld\n", (long)getpid());
-  g_ds41_lock_fd = fd;
-}
-
-/* Copies the direction adapter sets to the device and fills e->steer: each
- * layer's vectors, then for project mode the Gram terms of each edit. */
-static bool upload_directions(ds41_engine* e, const ds41_engine_options* opt) {
-  if (!opt->n_directions)
-    return true;
-  if (!opt->directions || !std::isfinite(opt->direction_scale))
-    return false;
-  const ds41_direction_set* at[DS41_N_LAYER][DS41_N_DIRECTION_SITES] = {};
-  uint64_t floats = 0;
-  for (uint32_t i = 0; i < opt->n_directions; i++) {
-    const ds41_direction_set& set = opt->directions[i];
-    if (set.layer >= DS41_N_LAYER || set.site >= DS41_N_DIRECTION_SITES || !set.count ||
-        set.count > DS41_V41_STEER_MAX_K || !set.vectors || at[set.layer][set.site]) {
-      fprintf(stderr, "ds41: direction set %u is invalid (at most %u vectors per site and layer)\n", i,
-              DS41_V41_STEER_MAX_K);
-      return false;
-    }
-    at[set.layer][set.site] = &set;
-    floats += (uint64_t)set.count * DS41_N_EMBD;
-  }
-  floats += (uint64_t)DS41_N_LAYER * 2 * DS41_V41_STEER_GRAM;
-  std::vector<float> host;
-  host.reserve(floats);
-  /* Offsets into host, resolved to device pointers after the copy. */
-  struct Slot {
-    int64_t extra = -1, total = -1, gram = -1;
-  } slots[DS41_N_LAYER][2];
-  for (uint32_t il = 0; il < DS41_N_LAYER; il++) {
-    const ds41_direction_set* sites[2][2] = {{nullptr, at[il][DS41_SITE_ATTN_OUT]},
-                                             {at[il][DS41_SITE_SHEXP_OUT], at[il][DS41_SITE_FFN_OUT]}};
-    for (int k = 0; k < 2; k++) {
-      const ds41_direction_set* extra = sites[k][0];
-      const ds41_direction_set* total = sites[k][1];
-      if (!extra && !total)
-        continue;
-      Slot& slot = slots[il][k];
-      ds41_v41_steer& st = e->steer[il][k];
-      if (extra) {
-        slot.extra = (int64_t)host.size();
-        host.insert(host.end(), extra->vectors, extra->vectors + (uint64_t)extra->count * DS41_N_EMBD);
-        st.extra_k = extra->count;
-      }
-      if (total) {
-        slot.total = (int64_t)host.size();
-        host.insert(host.end(), total->vectors, total->vectors + (uint64_t)total->count * DS41_N_EMBD);
-        st.total_k = total->count;
-      }
-      slot.gram = (int64_t)host.size();
-      host.resize(host.size() + DS41_V41_STEER_GRAM);
-      ds41_v41_steer_gram(extra ? extra->vectors : nullptr, st.extra_k, total ? total->vectors : nullptr, st.total_k,
-                          DS41_N_EMBD, host.data() + slot.gram);
-    }
-  }
-  void* p = nullptr;
-  if (hipMalloc(&p, host.size() * sizeof(float)) != hipSuccess ||
-      hipMemcpy(p, host.data(), host.size() * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
-    if (p)
-      (void)hipFree(p);
+/* A TP2 pair holds one DSpark drafter, on the rank with more headroom for it
+ * (md41_tp_place_drafter): the ranks trade their headroom once, so both place
+ * it alike, and the other rank drops it. False when it fits neither rank or
+ * the trade fails. */
+static bool place_tp_drafter(md41_engine* e, uint64_t available,
+                             uint64_t resident, uint64_t session_reserve) {
+  const uint64_t drafter =
+      dspark_resident_bytes(e->dspark) + md41_dspark_head_bytes(e);
+  const uint64_t used = resident + session_reserve;
+  uint64_t own = available == 0 ? UINT64_MAX / 2
+                 : available > used ? available - used
+                                    : 0;
+  uint64_t peer = 0;
+  std::string error;
+  if (!e->tp->communicator->TransferBulk(&own, sizeof own, false, &peer,
+                                         sizeof peer, false, nullptr,
+                                         &error)) {
+    fprintf(stderr, "ds41: TP drafter placement failed: %s\n", error.c_str());
     return false;
   }
-  e->steer_vectors = static_cast<float*>(p);
-  for (uint32_t il = 0; il < DS41_N_LAYER; il++)
-    for (int k = 0; k < 2; k++) {
-      ds41_v41_steer& st = e->steer[il][k];
-      const Slot& slot = slots[il][k];
-      st.extra_v = slot.extra >= 0 ? e->steer_vectors + slot.extra : nullptr;
-      st.total_v = slot.total >= 0 ? e->steer_vectors + slot.total : nullptr;
-      st.gram = slot.gram >= 0 ? e->steer_vectors + slot.gram : nullptr;
-      st.scale = opt->direction_scale;
-      st.add = opt->direction_add ? 1 : 0;
-    }
+  const uint64_t headroom0 = e->tp->rank == 0 ? own : peer;
+  const uint64_t headroom1 = e->tp->rank == 0 ? peer : own;
+  const md41_tp_drafter_placement placement =
+      md41_tp_place_drafter(headroom0, headroom1, drafter);
   gufo::server::Logger::LogFormatted(
-      gufo::server::LogLevel::kInfo, "ds41", "direction adapter: %u sets (%s, scale %g), %.2f MiB",
-      opt->n_directions, opt->direction_add ? "add" : "project", (double)opt->direction_scale,
-      (double)host.size() * sizeof(float) / 1048576.0);
+      gufo::server::LogLevel::kInfo, "tp", "%s",
+      md41_tp_drafter_event(placement, headroom0, headroom1, drafter).c_str());
+  if (!placement.fits) {
+    fprintf(stderr, "ds41: the DSpark drafter fits neither TP rank\n");
+    return false;
+  }
+  e->tp->drafter_rank = (int)placement.rank;
+  if (placement.rank != e->tp->rank) {
+    model_close(&e->dspark->file);
+    delete e->dspark;
+    e->dspark = nullptr;
+  }
   return true;
 }
 
-/* Copies the LoRA halves to the device after checking each against the
- * model's own matrix, and sizes the scratch for the largest batch. */
-static bool upload_loras(ds41_engine* e, const ds41_engine_options* opt) {
-  if (!opt->n_loras)
-    return true;
-  if (!opt->loras)
-    return false;
-  uint64_t floats = 0;
-  bool seen[DS41_N_LAYER][DS41_N_LORA_TARGETS] = {};
-  for (uint32_t i = 0; i < opt->n_loras; i++) {
-    const ds41_lora_matrix& m = opt->loras[i];
-    if (m.layer >= DS41_N_LAYER || m.target >= DS41_N_LORA_TARGETS || !m.rank || !m.a || !m.b ||
-        !std::isfinite(m.scale) || seen[m.layer][m.target]) {
-      fprintf(stderr, "ds41: LoRA matrix %u is invalid\n", i);
-      return false;
-    }
-    seen[m.layer][m.target] = true;
-    const ds41_layer_weights& l = e->weights->layer[m.layer];
-    const ds41_tensor* w = m.target == DS41_LORA_ATTN_OUTPUT_B   ? l.attn_output_b
-                           : m.target == DS41_LORA_FFN_DOWN_SHEXP ? l.ffn_down_shexp
-                                                                  : l.ffn_down_exps;
-    const bool experts = m.target == DS41_LORA_FFN_DOWN_EXPS;
-    const uint64_t in = w->dim[0], out = experts ? w->dim[1] : w->elements / w->dim[0];
-    if (m.in != in || m.out != out || m.experts != (experts ? e->weights->n_expert : 0)) {
+static void md41_release_instance_lock(void) {
+  g_ds41_lock.Release();
+}
+
+/* Refuse to start a second DeepSeek V4.1 process. The model can map tens of
+ * GiB, so a stale accidental second run is more dangerous than a normal CLI
+ * error. */
+static void md41_acquire_instance_lock(void) {
+  const char* env_path = getenv("DS41_LOCK_FILE");
+  const std::filesystem::path lock_path =
+      (env_path && env_path[0])
+          ? std::filesystem::path(env_path)
+          : gufo::platform::DefaultProcessLockPath("ds4.lock");
+  bool contended = false;
+  std::string holder_pid;
+  g_ds41_lock = gufo::platform::FileLock::TryAcquireProcessLock(
+      lock_path, &contended, &holder_pid);
+  if (!g_ds41_lock.valid()) {
+    if (!contended)
+      fprintf(stderr, "ds41: failed to open or lock %s\n",
+              lock_path.string().c_str());
+    else if (!holder_pid.empty() && holder_pid != "?")
       fprintf(stderr,
-              "ds41: LoRA for blk.%u.%s is %u x %u (%u experts); the model's matrix is %" PRIu64 " x %" PRIu64
-              " (%u experts)\n",
-              m.layer, DS41_LORA_TARGETS[m.target], m.out, m.in, m.experts, out, in, experts ? e->weights->n_expert : 0);
-      return false;
-    }
-    floats += (uint64_t)std::max(m.experts, 1u) * m.rank * (m.in + m.out);
-    e->lora_max_rank = std::max(e->lora_max_rank, m.rank);
+              "ds41: another DeepSeek process is already running (pid %s); "
+              "refusing to start\n",
+              holder_pid.c_str());
+    else
+      fprintf(stderr,
+              "ds41: another DeepSeek process is already running; refusing "
+              "to start\n");
+    throw std::runtime_error("DeepSeek instance lock unavailable");
   }
-  /* Rows of a down launch: routed slots of the largest batch; larger
-   * batches go through in chunks. */
-  e->lora_t_rows = (uint32_t)(DS41_MAX_PREFILL_BATCH * DS41_N_EXPERT_USED);
-  void* p = nullptr;
-  void* t = nullptr;
-  if (hipMalloc(&p, floats * sizeof(float)) != hipSuccess ||
-      hipMalloc(&t, (uint64_t)e->lora_t_rows * e->lora_max_rank * sizeof(float)) != hipSuccess) {
-    if (p)
-      (void)hipFree(p);
-    return false;
-  }
-  e->lora_buf = static_cast<float*>(p);
-  e->lora_t = static_cast<float*>(t);
-  float* next = e->lora_buf;
-  for (uint32_t i = 0; i < opt->n_loras; i++) {
-    const ds41_lora_matrix& m = opt->loras[i];
-    const uint64_t na = (uint64_t)std::max(m.experts, 1u) * m.rank * m.in;
-    const uint64_t nb = (uint64_t)std::max(m.experts, 1u) * m.rank * m.out;
-    if (hipMemcpy(next, m.a, na * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
-        hipMemcpy(next + na, m.b, nb * sizeof(float), hipMemcpyHostToDevice) != hipSuccess)
-      return false;
-    e->lora[m.layer][m.target] = {next, next + na, m.rank, m.in, m.out, m.scale};
-    next += na + nb;
-  }
-  gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, "ds41",
-                                     "LoRA adapter: %u matrices, rank up to %u, %.2f MiB", opt->n_loras,
-                                     e->lora_max_rank, (double)floats * sizeof(float) / 1048576.0);
-  return true;
 }
 
-int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
+int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
   if (out)
     *out = nullptr;
   if (!out || !opt || !opt->model_path || !opt->model_path[0])
@@ -2031,45 +2033,55 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
             DS41_MAX_PREFILL_BATCH);
     return 1;
   }
-  if (opt->expert_cache_bytes && !opt->stream_experts) {
-    fprintf(stderr, "ds41: an expert cache size needs expert streaming\n");
-    return 1;
-  }
   static std::mutex load_mutex;
   const std::lock_guard lock(load_mutex);
-  if (g_ds41_lock_fd >= 0) {
+  if (g_ds41_lock.valid()) {
     fprintf(stderr, "ds41: a DeepSeek engine is already open\n");
     return 1;
   }
-  ds41_engine* e = nullptr;
+  md41_engine* e = nullptr;
   try {
-    ds41_acquire_instance_lock();
+    md41_acquire_instance_lock();
 
-    e = static_cast<ds41_engine*>(ds41_xcalloc(1, sizeof(ds41_engine)));
-    e->model = static_cast<ds41_model*>(ds41_xcalloc(1, sizeof(ds41_model)));
-    e->model->fd = -1;
+    e = static_cast<md41_engine*>(md41_xcalloc(1, sizeof(md41_engine)));
+    e->model = static_cast<md41_model*>(md41_xcalloc(1, sizeof(md41_model)));
     e->prefill_batch = opt->prefill_batch ? opt->prefill_batch
                                           : DS41_DEFAULT_PREFILL_BATCH;
+    e->sessions = std::max(opt->sessions, 1u);
     e->exact_prefill = opt->exact_prefill;
     e->weights =
-        static_cast<ds41_weights*>(ds41_xcalloc(1, sizeof(ds41_weights)));
+        static_cast<md41_weights*>(md41_xcalloc(1, sizeof(md41_weights)));
 
-    /* The last shard of a build is the Engram file all builds share. */
+    /* One shard of a build is the Engram file all builds share. */
     std::vector<std::string> shards = model_shard_paths(opt->model_path);
-    const std::string engram_path = shards.back();
+    const size_t engram_index = engram_shard_index(shards);
+    const std::string engram_path = shards[engram_index];
     if (shards.size() > 1)
-      shards.pop_back();
+      shards.erase(shards.begin() + (std::ptrdiff_t)engram_index);
     model_open(e->model, shards);
     require_current_layout(e->model, opt->model_path);
     if (shards.size() == 1 && engram_path == shards[0])
-      ds41_die("the model path must be the first shard of a split build");
-    e->vocab = ds41_vocab_create(e->model);
+      md41_die("the model path must be the first shard of a split build");
+    e->vocab = md41_vocab_create(e->model);
     config_validate_model(e->model);
     weights_bind(e->weights, e->model);
+    if (opt->tp) {
+      if (opt->tp->world_size() != 2 || opt->tp->rank() > 1)
+        throw std::runtime_error("TP runs two ranks");
+      e->tp = new md41_tp();
+      e->tp->communicator = opt->tp;
+      e->tp->rank = opt->tp->rank();
+      weights_take_rank(e->weights, e->tp->rank);
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kInfo, "ds41",
+          "event=tp_rank_weights rank=%u heads=%u..%u", e->tp->rank,
+          md41_tp_head0(e->tp), md41_tp_head0(e->tp) + md41_tp_split::kHeads - 1);
+    }
     {
-      e->engram = static_cast<ds41_engram_tables*>(
-          ds41_xcalloc(1, sizeof(ds41_engram_tables)));
-      engram_open(e->engram, e->weights, e->model, engram_path);
+      e->engram = static_cast<md41_engram_tables*>(
+          md41_xcalloc(1, sizeof(md41_engram_tables)));
+      engram_open(e->engram, e->weights, e->model, engram_path,
+                  (uint32_t)engram_index);
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kInfo, "ds41",
           "%s: %u backbone shard(s), %.2f GiB device-eligible weights; Engram %s "
@@ -2082,7 +2094,7 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
     }
     warn_free_cma();
     if (opt->dspark_model_path && opt->dspark_model_path[0]) {
-      e->dspark = new ds41_dspark_model();
+      e->dspark = new md41_dspark_model();
       dspark_open(e->dspark, opt->dspark_model_path);
     }
     if (opt->validate_only) {
@@ -2092,40 +2104,65 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
 
     e->rocm_ready =
         true;  // Cleanup is needed once backend initialization starts.
-    if (!ds41_gpu_init()) {
+    if (!md41_gpu_init()) {
       fprintf(stderr, "ds41: ROCm backend unavailable; aborting startup\n");
-      ds41_engine_close(e);
+      md41_engine_close(e);
       *out = NULL;
       return 1;
     }
 
-    /* Streaming is opt-in: a silent fallback would turn a misconfigured host
-     * (a small GTT limit, free CMA) into a much slower server. */
-    const bool streaming = opt->stream_experts;
-    if (!narrow_f32_routers(e->weights, e->model)) {
-      fprintf(stderr, "ds41: failed to upload the BF16 routers\n");
-      ds41_engine_close(e);
+    /* Stream when asked to, or when the whole model does not fit. A TP2
+     * rank keeps its rows of every expert resident. */
+    if (e->tp && (opt->stream_experts == true || opt->expert_cache_bytes != 0)) {
+      fprintf(stderr, "ds41: a TP2 rank keeps every expert resident: drop --stream-experts "
+                      "and --expert-cache-bytes\n");
+      md41_engine_close(e);
       *out = NULL;
       return 1;
     }
-    const uint64_t available = ds41_expert_available_memory();
-    const uint64_t resident =
-        model_resident_bytes(e->model, e->weights, streaming) +
-        (e->weights->router_bf16 ? (uint64_t)DS41_N_LAYER * router_elements(e->weights) * sizeof(uint16_t) : 0);
-    const uint64_t needed = resident + dspark_resident_bytes(e->dspark) + (2ull << 30);
-    if (!streaming && available != 0 && needed > available) {
-      char drafter[48] = "";
-      if (e->dspark)
-        snprintf(drafter, sizeof(drafter), ", %.2f GiB drafter", (double)dspark_resident_bytes(e->dspark) / 1073741824.0);
-      fprintf(stderr,
-              "ds41: the model needs %.2f GiB (%.2f GiB weights%s, 2 GiB for sessions) but %.2f GiB of memory "
-              "is available, excluding free CMA. Free memory, check the GTT limit and CMA (README_DEEPSEEK.md, "
-              "host setup), or pass --stream-experts to stream routed experts from the SSD, more slowly\n",
-              (double)needed / 1073741824.0, (double)resident / 1073741824.0, drafter,
-              (double)available / 1073741824.0);
-      ds41_engine_close(e);
+    bool streaming = opt->stream_experts == true || opt->expert_cache_bytes != 0;
+    const std::vector<uint16_t> routers = narrow_f32_routers(e->weights, e->model);
+    uint64_t available = md41_expert_available_memory();
+    const uint64_t router_bytes = routers.size() * sizeof(uint16_t);
+    uint64_t resident =
+        model_resident_bytes(e->model, e->weights, streaming) + router_bytes +
+        md41_engine_head_sketch_bytes(e);
+    if (e->tp && e->dspark && !place_tp_drafter(e, available, resident, 2ull << 30)) {
+      md41_engine_close(e);
       *out = NULL;
       return 1;
+    }
+    uint64_t needed = resident + dspark_resident_bytes(e->dspark) +
+                            (e->tp && e->dspark ? md41_dspark_head_bytes(e) : 0) +
+                            (2ull << 30);
+    if (e->tp && available != 0 && needed > available) {
+      gufo::server::Logger::LogFormatted(
+          gufo::server::LogLevel::kError, "ds41",
+          "event=tp_rank_budget rank=%u resident_weights_bytes=%" PRIu64
+          " drafter_bytes=%" PRIu64 " session_reserve_bytes=%" PRIu64
+          " available_bytes=%" PRIu64 ": this rank's experts do not fit resident",
+          e->tp->rank, resident, dspark_resident_bytes(e->dspark), (uint64_t)(2ull << 30),
+          available);
+      md41_engine_close(e);
+      *out = NULL;
+      return 1;
+    }
+    if (!e->tp && !streaming) {
+      const auto decision = gufo::expert_stream::DecideResidency(
+          opt->stream_experts, needed - (2ull << 30), 2ull << 30);
+      needed = decision.needed_bytes;
+      available = decision.available_bytes;
+      if (decision.residency == gufo::expert_stream::Residency::kRefused)
+        throw std::runtime_error(gufo::expert_stream::DescribeResidency(decision));
+      streaming = decision.residency == gufo::expert_stream::Residency::kStreamed;
+      if (streaming)
+        gufo::server::Logger::LogFormatted(
+            gufo::server::LogLevel::kInfo, "ds41", "%s",
+            gufo::expert_stream::DescribeResidency(decision).c_str());
+    }
+    if (streaming) {
+      resident = model_resident_bytes(e->model, e->weights, streaming) + router_bytes +
+                 md41_engine_head_sketch_bytes(e);
     }
     if (streaming) {
       gufo::server::Logger::LogFormatted(
@@ -2133,35 +2170,50 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
           "streaming routed experts: %.2f GiB dense weights, %.2f GiB available unified memory",
           (double)resident / 1073741824.0, (double)available / 1073741824.0);
     }
-    ds41_gpu_set_resident_weight_bytes(resident);
-    (void)ds41_gpu_set_model_shards(e->model->shard_fd, e->model->shard_offset,
-                                    e->model->shard_size, e->model->n_shards);
-    if (!ds41_gpu_set_model_map_range(
-            e->model->map, e->model->size, e->model->tensor_data_pos,
+    if (e->tp) {
+      e->prefill_batch = DS41_TP_PREFILL_BATCH;
+    } else if (!streaming && opt->prefill_batch == 0) {
+      e->prefill_batch = md41_resident_prefill_batch(available, needed);
+    }
+    announce_need(e, *opt, resident, streaming);
+    if (!upload_routers(e->weights, routers)) {
+      fprintf(stderr, "ds41: failed to upload the BF16 routers\n");
+      md41_engine_close(e);
+      *out = NULL;
+      return 1;
+    }
+    md41_gpu_set_resident_weight_bytes(resident);
+    (void)md41_gpu_set_model_shards(e->model->shard_fd, e->model->shard_data,
+                                    e->model->shard_offset, e->model->shard_size,
+                                    e->model->n_shards);
+    if (!md41_gpu_set_model_map_range(
+            e->model, e->model->size, e->model->tensor_data_pos,
             e->model->size - e->model->tensor_data_pos,
             e->model->max_tensor_bytes)) {
       fprintf(stderr,
               "ds41: ROCm failed to map model views; aborting startup. "
               "This is commonly caused by insufficient memory or accelerator "
               "VM budget.\n");
-      ds41_engine_close(e);
+      md41_engine_close(e);
       *out = NULL;
       return 1;
     }
     if (!accelerator_cache_model_tensors(e->model, e->weights, streaming)) {
       fprintf(stderr, "ds41: ROCm failed to prepare startup model cache\n");
-      ds41_engine_close(e);
+      md41_engine_close(e);
       *out = NULL;
       return 1;
     }
+    /* Without a sketch every selection computes the whole head. */
+    (void)md41_engine_prepare_head_sketch(e);
     if (e->dspark) {
-      if (!ds41_dspark_upload(e->dspark)) {
+      if (!md41_dspark_upload(e->dspark)) {
         fprintf(stderr, "ds41: DSpark drafter upload failed\n");
-        ds41_engine_close(e);
+        md41_engine_close(e);
         *out = NULL;
         return 1;
       }
-      (void)ds41_dspark_prepare_head(e);
+      (void)md41_dspark_prepare_head(e);
       gufo::server::Logger::LogFormatted(
           gufo::server::LogLevel::kInfo, "ds41",
           "DSpark drafter %s: %.2f GiB resident", opt->dspark_model_path,
@@ -2171,47 +2223,40 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
 
     if (streaming) {
       const std::string histogram = std::string(opt->model_path) + ".expert-histogram";
-      e->expert_store = ds41_expert_store_create(e->model, e->weights, opt->expert_cache_bytes,
+      e->expert_store = md41_expert_store_create(e->model, e->weights, opt->expert_cache_bytes,
                                                  e->prefill_batch, histogram.c_str());
       if (!e->expert_store) {
         fprintf(stderr, "ds41: failed to initialize the streamed expert store\n");
-        ds41_engine_close(e);
+        md41_engine_close(e);
         *out = nullptr;
         return 1;
       }
       const std::string tails = std::string(opt->model_path) + ".expert-tails";
-      if (access(tails.c_str(), F_OK) == 0)
-        (void)ds41_expert_store_attach_tails(e->expert_store, tails.c_str());
-    }
-    if (!upload_loras(e, opt)) {
-      fprintf(stderr, "ds41: failed to load the LoRA adapter\n");
-      ds41_engine_close(e);
-      *out = nullptr;
-      return 1;
-    }
-    if (!upload_directions(e, opt)) {
-      fprintf(stderr, "ds41: failed to load the direction adapter\n");
-      ds41_engine_close(e);
-      *out = nullptr;
-      return 1;
+      std::error_code exists_error;
+      if (std::filesystem::exists(tails, exists_error))
+        (void)md41_expert_store_attach_tails(e->expert_store, tails.c_str());
     }
 
     *out = e;
     return 0;
   } catch (const std::exception& error) {
     fprintf(stderr, "ds41: model load failed: %s\n", error.what());
-    ds41_engine_close(e);
+    md41_engine_close(e);
     if (!e)
-      ds41_release_instance_lock();
+      md41_release_instance_lock();
     return 1;
   }
 }
 
-bool ds41_engine_exact_prefill(const ds41_engine* e) {
+uint32_t md41_engine_prefill_batch(const md41_engine* e) {
+  return e ? e->prefill_batch : 0;
+}
+
+bool md41_engine_exact_prefill(const md41_engine* e) {
     return e && e->exact_prefill;
 }
 
-int ds41_engine_enable_image_routing(ds41_engine* e) {
+int md41_engine_enable_image_routing(md41_engine* e) {
     if (!e || !e->rocm_ready)
         return 1;
     if (e->image_bias)
@@ -2220,7 +2265,7 @@ int ds41_engine_enable_image_routing(ds41_engine* e) {
     std::vector<float> bias((uint64_t)DS41_N_LAYER * experts);
     for (uint32_t il = 0; il < DS41_N_LAYER; il++)
         memcpy(bias.data() + (uint64_t)il * experts,
-               e->model->map + e->weights->layer[il].ffn_exp_probs_b_vl->abs_offset,
+               md41_model_bytes(e->model, e->weights->layer[il].ffn_exp_probs_b_vl->abs_offset),
                experts * sizeof(float));
     for (float value : bias)
         if (!std::isfinite(value))
@@ -2237,60 +2282,69 @@ int ds41_engine_enable_image_routing(ds41_engine* e) {
     return 0;
 }
 
-bool ds41_engine_has_image_bias(const ds41_engine* e) {
+bool md41_engine_has_image_bias(const md41_engine* e) {
     return e && e->image_bias;
 }
 
-gufo::expert_stream::Store* ds41_engine_expert_store(ds41_engine* e) {
-  return e ? ds41_expert_store_handle(e->expert_store) : nullptr;
+gufo::md41_store::Store* md41_engine_expert_store(md41_engine* e) {
+  return e ? md41_expert_store_handle(e->expert_store) : nullptr;
 }
 
-bool ds41_engine_fit_expert_cache(ds41_engine* e) {
-  return !e || !e->expert_store || ds41_expert_store_fit_available(e->expert_store);
+bool md41_engine_fit_expert_cache(md41_engine* e) {
+  return !e || !e->expert_store || md41_expert_store_fit_available(e->expert_store);
 }
 
-bool ds41_engine_has_dspark(const ds41_engine* e) {
-  return e && e->dspark && e->dspark->device;
+bool md41_engine_has_dspark(const md41_engine* e) {
+  /* A TP2 rank without the pair's drafter verifies its peer's blocks. */
+  return e && ((e->dspark && e->dspark->device) ||
+               (e->tp && e->tp->drafter_rank >= 0));
 }
 
-int ds41_engine_vocab_size(const ds41_engine* e) {
-  return e ? ds41_vocab_size(e->vocab) : 0;
+bool md41_engine_tp_drafts(const md41_engine* e) {
+  return e && e->tp && e->tp->drafter_rank >= 0;
 }
 
-const char* ds41_engine_model_name(const ds41_engine* e) {
+int md41_engine_vocab_size(const md41_engine* e) {
+  return e ? md41_vocab_size(e->vocab) : 0;
+}
+
+int md41_engine_think_end_token(const md41_engine* e) {
+  return e ? md41_vocab_think_end(e->vocab) : -1;
+}
+
+const char* md41_engine_model_name(const md41_engine* e) {
   (void)e;
   return DS41_MODEL_SHAPE_NAME;
 }
 
-void ds41_engine_close(ds41_engine* e) {
+void md41_engine_close(md41_engine* e) {
   if (!e)
     return;
   if (e->image_bias)
     (void)hipFree(e->image_bias);
-  if (e->steer_vectors)
-    (void)hipFree(e->steer_vectors);
-  if (e->lora_buf)
-    (void)hipFree(e->lora_buf);
-  if (e->lora_t)
-    (void)hipFree(e->lora_t);
+  if (e->head_sketch) {
+    (void)hipFree(e->head_sketch);
+    (void)hipFree(e->head_scratch);
+  }
   if (e->weights && e->weights->router_bf16)
     (void)hipFree(e->weights->router_bf16);
-  ds41_expert_store_log(e->expert_store);
-  ds41_expert_store_destroy(e->expert_store);
+  md41_expert_store_log(e->expert_store);
+  md41_expert_store_destroy(e->expert_store);
   weights_free(e->weights);
+  delete e->tp;
   if (e->dspark) {
-    ds41_dspark_free(e->dspark);
+    md41_dspark_free(e->dspark);
     model_close(&e->dspark->file);
     delete e->dspark;
     e->dspark = NULL;
   }
   engram_close(e->engram);
   e->engram = NULL;
-  ds41_vocab_destroy(e->vocab);
+  md41_vocab_destroy(e->vocab);
   model_close(e->model);
   if (e->rocm_ready)
-    ds41_gpu_cleanup();
-  ds41_release_instance_lock();
+    md41_gpu_cleanup();
+  md41_release_instance_lock();
   free(e->weights);
   free(e->model);
   free(e);

@@ -4,15 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/adapter.hpp>
+#include <gufo/ext/transfer_pool.hpp>
 #include <memory>
 #include <span>
 #include <vector>
 
-#include <gufo/ext/adapter.hpp>
-#include <gufo/ext/transfer_pool.hpp>
 #include "engine.hpp"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 // One continuation's state, by component (ID = index + 1).
 enum class ContinuationPart : std::uint8_t {
@@ -28,7 +28,7 @@ struct ContinuationComponent {
   cache::ComponentDescriptor descriptor;
   ContinuationPart part;
   std::uint32_t layer{0};
-  int state{0};            // ds41_state_part of kRows
+  int state{0};            // md41_state_part of kRows
   std::uint32_t ratio{1};  // tokens per row of kRows
 };
 // Serves DeepSeek V4.1 Flash sessions to the component cache. Tokens and the
@@ -66,6 +66,22 @@ public:
       cache::MutationGuard&) override;
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
       const cache::Slot&) const override;
+  [[nodiscard]] cache::Rows OptionalCaptureBoundary(
+      const cache::Slot&, cache::Rows position,
+      cache::Rows prompt) const override;
+  [[nodiscard]] std::vector<cache::ComponentPosition>
+  PrefillCheckpointPositions(const cache::Slot&, cache::Rows) const override;
+  // In-pass captures (md41_decoder_set_captures). Whether a pass of a prompt
+  // of `prompt` tokens that covers `boundary` captures it in place: the
+  // state there holds no decoder-layer rows and no open compressor group.
+  [[nodiscard]] bool CapturesInPass(const cache::Slot&, cache::Rows boundary,
+                                    cache::Rows prompt) const;
+  // The boundaries the slot's next evaluations keep (none: no captures).
+  void SetInPassCaptures(cache::Slot&, std::span<const cache::Rows>);
+  // Exposes each kept boundary as the slot's state while `consume` runs with
+  // its index, then drops them all.
+  void ConsumeInPassCaptures(cache::Slot&,
+                             const std::function<void(std::size_t)>& consume);
   [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
       const cache::Slot&, cache::Rows first, cache::Rows end) const override;
   void BeginRestore(cache::Slot&,
@@ -130,5 +146,5 @@ private:
   std::vector<cache::ComponentDescriptor> descriptors_;
   cache::Identity identity_;
 };
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 #endif

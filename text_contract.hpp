@@ -6,7 +6,7 @@
 #include <optional>
 #include <string_view>
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 /// Identity of the registered V4.1 DSML dialect, which writes each tag name
 /// after a space and names the call block `calls`.
@@ -24,6 +24,6 @@ inline constexpr std::string_view kToolDialectId = "deepseek41";
 [[nodiscard]] std::optional<sampling::TextSamplingDefaults>
 ProbeSamplingDefaults(const core::GgufReader& reader);
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_TEXT_CONTRACT_HPP_

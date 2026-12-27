@@ -11,7 +11,7 @@
 
 #include "tool_calls.hpp"
 
-namespace ds41 = gufo::models::deepseek_v41_flash;
+namespace ds41 = gufo::models::deepseek41_multidrive;
 
 #define CHECK(condition)                                                   \
   do {                                                                     \

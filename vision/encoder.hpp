@@ -4,15 +4,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <gufo/ext/image.hpp>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 
-#include <gufo/ext/image.hpp>
 #include "vision/prompt.hpp"
 
-namespace gufo::models::deepseek_v41_flash::vision {
+namespace gufo::models::deepseek41_multidrive::vision {
 
 inline constexpr std::uint32_t kEmbeddingWidth = 5120;
 
@@ -51,11 +51,16 @@ public:
   /// SHA-256 of the whole sidecar, computed once.
   [[nodiscard]] const std::string& identity() const;
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  /// What Upload() will put on the device.
+  [[nodiscard]] std::size_t WeightBytes() const;
   /// Upload the weights now instead of in the first Encode. Repeated calls
   /// keep the existing upload.
   void Upload();
+  /// GPU and pinned memory one Encode of `grid` allocates beside the
+  /// weights, the returned embedding included.
+  [[nodiscard]] static std::uint64_t ScratchBytes(const ImageGrid& grid);
   /// `pixels` is the padded image of `grid` (PadImage). Calls are serialized
-  /// by the owner; scratch is sized by the image.
+  /// by the owner; scratch is sized by the image (ScratchBytes).
   [[nodiscard]] std::shared_ptr<const Embedding> Encode(
       const core::Image& pixels, const ImageGrid& grid,
       const Observer& observer = {},
@@ -66,6 +71,6 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace gufo::models::deepseek_v41_flash::vision
+}  // namespace gufo::models::deepseek41_multidrive::vision
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_VISION_ENCODER_HPP_

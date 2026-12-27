@@ -1,4 +1,5 @@
 #include <chrono>
+#include <gufo/ext/experimental/text_tp.hpp>
 #include <gufo/ext/generated/deepseek41flash_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
@@ -8,7 +9,7 @@
 #include "runner.hpp"
 #include "text_contract.hpp"
 
-namespace gufo::models::deepseek_v41_flash {
+namespace gufo::models::deepseek41_multidrive {
 
 int RunDeepSeekBenchmark(const ext::TextBenchOptions& options,
                          const std::shared_ptr<const core::GgufReader>& reader,
@@ -22,12 +23,12 @@ int RunDeepSeekChat(const ext::TextPromptOptions& options,
                     const core::GgufReader& reader,
                     std::chrono::steady_clock::time_point load_start);
 
-}  // namespace gufo::models::deepseek_v41_flash
+}  // namespace gufo::models::deepseek41_multidrive
 
-void deepseek41flash_provider_register(gufo::ext::Registry& registry) {
-  namespace ds41 = gufo::models::deepseek_v41_flash;
+void deepseek41multidrive_provider_register(gufo::ext::Registry& registry) {
+  namespace ds41 = gufo::models::deepseek41_multidrive;
   registry.AddProvider(
-      gufo::ext::generated::extension_deepseek41flash::kProvider_deepseek41);
+      gufo::ext::generated::extension_deepseek41multidrive::kProvider_deepseek41);
   registry.AddTextProvider({
       .id = "deepseek41",
       .probe = &ds41::ProbeDeepSeek41,
@@ -43,5 +44,9 @@ void deepseek41flash_provider_register(gufo::ext::Registry& registry) {
       .speculative_defaults = {{.backend = "dspark",
                                 .max_draft_tokens = 7,
                                 .min_draft_tokens = 1}},
+      .bench_concurrency = true,
   });
+  // `--tp-world-size 2` finds the factory by the text provider's id.
+  gufo::ext::experimental::RegisterTpTextRunnerFactory(
+      "deepseek41", &ds41::CreateDeepSeekTpTextRunner);
 }

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -77,16 +78,16 @@ bool Case(uint32_t n, int rows, std::mt19937& rng) {
   const float* src = h;
   bool ok = true;
   if (expand) {
-    ok = ds41_v41_hc_expand_sum(x, y, r, h, post, comb, want_h, kHc, kDim, n) ==
+    ok = md41_v41_hc_expand_sum(x, y, r, h, post, comb, want_h, kHc, kDim, n) ==
          0;
     src = want_h;
   }
-  ok = ok && ds41_v41_hc_mixes(fn, src, want_mix, kHc, kDim, eps, n) == 0 &&
-       ds41_v41_hc_collapse_norm(src, pre, norm_w, want_xn, kHc, kDim, eps,
+  ok = ok && md41_v41_hc_mixes(fn, src, want_mix, kHc, kDim, eps, n) == 0 &&
+       md41_v41_hc_collapse_norm(src, pre, norm_w, want_xn, kHc, kDim, eps,
                                  n) == 0 &&
-       ds41_v41_hc_state_pass(expand ? y : nullptr, x, r, post, comb, h, got_h,
-                              pre, norm_w, got_xn, fn, got_mix, kHc, kDim, eps,
-                              n) == 0 &&
+       md41_v41_hc_state_pass(expand ? y : nullptr, x, r, post, comb, h, got_h,
+                              pre, norm_w, got_xn, nullptr, fn, got_mix, kHc,
+                              kDim, eps, n) == 0 &&
        hipDeviceSynchronize() == hipSuccess;
   if (!ok) {
     std::printf("hc state pass n=%u rows=%d: launch failed\n", n, rows);
@@ -105,6 +106,85 @@ bool Case(uint32_t n, int rows, std::mt19937& rng) {
                    want_mix, got_mix, want_xn, got_xn})
     (void)hipFree(p);
   return pass;
+}
+
+/* An attention close that stores no state and the deferred FFN close behind
+ * it against the two closes that pass the state through memory: identical
+ * state, mixes and rows, with the FP16 rows to_half would give. */
+bool DeferredCase(uint32_t n, std::mt19937& rng) {
+  constexpr uint32_t kRows = 6;
+  const float eps = 1e-6f;
+  const std::size_t dims = (std::size_t)n * kDim, state = dims * kHc;
+  const auto h0 = Random(state, -2.0f, 2.0f, rng);
+  float *h = Device(h0), *got_h = Device(h0),
+        *h2 = Device(std::vector<float>(state)),
+        *y0 = Device(Random(dims, -2.0f, 2.0f, rng)),
+        *y = Device(Random(dims, -2.0f, 2.0f, rng)),
+        *x = Device(Random(dims * kRows, -2.0f, 2.0f, rng)),
+        *norm_w = Device(Random(kDim, 0.5f, 1.5f, rng)),
+        *fn =
+            Device(Random((std::size_t)kMix * kHc * kDim, -0.05f, 0.05f, rng));
+  float *post[2], *comb[2], *pre[2], *want_mix[2], *got_mix[2], *want_xn[2],
+      *got_xn[2];
+  uint16_t *want_half[2], *got_half[2];
+  for (int i = 0; i < 2; i++) {
+    post[i] = Device(Random((std::size_t)n * kHc, 0.0f, 2.0f, rng));
+    comb[i] = Device(Random((std::size_t)n * kHc * kHc, 0.0f, 1.0f, rng));
+    pre[i] = Device(Random((std::size_t)n * kHc, 0.0f, 1.0f, rng));
+    for (float** p : {&want_mix[i], &got_mix[i]})
+      *p = Device(std::vector<float>((std::size_t)n * kMix));
+    for (float** p : {&want_xn[i], &got_xn[i]})
+      *p = Device(std::vector<float>(dims));
+    for (uint16_t** p : {&want_half[i], &got_half[i]})
+      (void)hipMalloc(p, dims * sizeof(uint16_t));
+  }
+  const bool ok =
+      md41_v41_hc_state_pass(y0, nullptr, 0, post[0], comb[0], h, h2, pre[0],
+                             norm_w, want_xn[0], nullptr, fn, want_mix[0], kHc,
+                             kDim, eps, n) == 0 &&
+      md41_v41_hc_state_pass(y, x, kRows, post[1], comb[1], h2, h, pre[1],
+                             norm_w, want_xn[1], nullptr, fn, want_mix[1], kHc,
+                             kDim, eps, n) == 0 &&
+      md41_v41_hc_state_pass(y0, nullptr, 0, post[0], comb[0], got_h, nullptr,
+                             pre[0], norm_w, got_xn[0], got_half[0], fn,
+                             got_mix[0], kHc, kDim, eps, n) == 0 &&
+      md41_v41_hc_state_pass_deferred(y0, post[0], comb[0], y, x, kRows,
+                                      post[1], comb[1], got_h, pre[1], norm_w,
+                                      got_xn[1], got_half[1], fn, got_mix[1],
+                                      kHc, kDim, eps, n) == 0 &&
+      md41_v41_to_half(want_xn[0], want_half[0], dims) == 0 &&
+      md41_v41_to_half(want_xn[1], want_half[1], dims) == 0 &&
+      hipDeviceSynchronize() == hipSuccess;
+  bool same = ok;
+  const auto equal = [&](const void* a, const void* b, std::size_t bytes) {
+    std::vector<uint8_t> x(bytes), y(bytes);
+    (void)hipMemcpy(x.data(), a, bytes, hipMemcpyDeviceToHost);
+    (void)hipMemcpy(y.data(), b, bytes, hipMemcpyDeviceToHost);
+    return x == y;
+  };
+  if (ok) {
+    same = equal(h, got_h, state * sizeof(float));
+    for (int i = 0; i < 2; i++)
+      same = same &&
+             equal(want_mix[i], got_mix[i],
+                   (std::size_t)n * kMix * sizeof(float)) &&
+             equal(want_xn[i], got_xn[i], dims * sizeof(float)) &&
+             equal(want_half[i], got_half[i], dims * sizeof(uint16_t));
+  }
+  std::printf("hc deferred closes n=%u: %s\n", n,
+              !ok    ? "launch failed"
+              : same ? "identical"
+                     : "FAIL");
+  for (float* p : {h, got_h, h2, y0, y, x, norm_w, fn})
+    (void)hipFree(p);
+  for (int i = 0; i < 2; i++) {
+    for (float* p : {post[i], comb[i], pre[i], want_mix[i], got_mix[i],
+                     want_xn[i], got_xn[i]})
+      (void)hipFree(p);
+    (void)hipFree(want_half[i]);
+    (void)hipFree(got_half[i]);
+  }
+  return ok && same;
 }
 
 /* Tokens in one launch against one launch per token: identical mixes, pre,
@@ -126,13 +206,14 @@ bool MixCase(uint32_t n, std::mt19937& rng) {
   }
   bool ok = true;
   for (uint32_t t = 0; t < n && ok; t++)
-    ok = ds41_v41_hc_mix(fn, h + (std::size_t)t * kHc * kDim, scale, base,
+    ok = md41_v41_hc_mix(fn, h + (std::size_t)t * kHc * kDim, scale, base,
                          want[0] + t * kMix, want[1] + t * kHc,
                          want[2] + t * kHc, want[3] + t * kHc * kHc, kHc, kDim,
-                         eps, iters, hc_eps, 1, nullptr) == 0;
-  ok = ok &&
-       ds41_v41_hc_mix(fn, h, scale, base, got[0], got[1], got[2], got[3], kHc,
-                       kDim, eps, iters, hc_eps, n, nullptr) == 0 &&
+                         eps, iters, hc_eps, 1, nullptr, 0) == 0;
+  /* The unordered launch shares its partial sums with the one before. */
+  ok = ok && hipDeviceSynchronize() == hipSuccess &&
+       md41_v41_hc_mix(fn, h, scale, base, got[0], got[1], got[2], got[3], kHc,
+                       kDim, eps, iters, hc_eps, n, nullptr, 1) == 0 &&
        hipDeviceSynchronize() == hipSuccess;
   bool same = ok;
   for (int i = 0; i < 4 && ok; i++) {
@@ -153,6 +234,53 @@ bool MixCase(uint32_t n, std::mt19937& rng) {
   return ok && same;
 }
 
+/* Mixes on a side stream (a streamed decoder's expert prediction) overlapping
+ * the null stream's must leave both sides' outputs as they are alone. */
+bool OverlappedMixCase(uint32_t n, std::mt19937& rng) {
+  constexpr int kRounds = 400;
+  float* const fn =
+      Device(Random((std::size_t)kMix * kHc * kDim, -0.02f, 0.02f, rng));
+  float* const scale = Device(Random(3, 0.5f, 1.5f, rng));
+  float* const base = Device(Random(kMix, -1.0f, 1.0f, rng));
+  const std::size_t state = (std::size_t)n * kHc * kDim;
+  float* const h[2] = {Device(Random(state, -1.0f, 1.0f, rng)),
+                       Device(Random(state, -1.0f, 1.0f, rng))};
+  /* Per side: mixes, pre, post and comb of n tokens. */
+  const std::size_t rows = (std::size_t)n * 2 * kMix;
+  float* const out[2] = {Device(std::vector<float>(rows)),
+                         Device(std::vector<float>(rows))};
+  hipStream_t side = nullptr;
+  bool ok = fn && scale && base && h[0] && h[1] && out[0] && out[1] &&
+            hipStreamCreateWithFlags(&side, hipStreamNonBlocking) == hipSuccess;
+  const auto mix = [&](int i, hipStream_t stream) {
+    float* const pre = out[i] + (std::size_t)n * kMix;
+    float* const post = pre + (std::size_t)n * kHc;
+    return md41_v41_hc_mix(fn, h[i], scale, base, out[i], pre, post,
+                           post + (std::size_t)n * kHc, kHc, kDim, 1e-6f, 20,
+                           1e-6f, n, stream, 0) == 0;
+  };
+  std::vector<float> want[2];
+  for (int i = 0; i < 2 && ok; ++i) {
+    ok = mix(i, nullptr) && hipDeviceSynchronize() == hipSuccess;
+    want[i] = Host(out[i], rows);
+  }
+  int wrong = 0;
+  for (int round = 0; round < kRounds && ok; ++round) {
+    for (int k = 0; k < 4 && ok; ++k)
+      ok = mix(0, nullptr) && mix(1, side);
+    ok = ok && hipDeviceSynchronize() == hipSuccess;
+    for (int i = 0; i < 2 && ok; ++i)
+      wrong += Host(out[i], rows) != want[i];
+  }
+  for (float* p : {fn, scale, base, h[0], h[1], out[0], out[1]})
+    (void)hipFree(p);
+  if (side)
+    (void)hipStreamDestroy(side);
+  std::printf("overlapped mixes n=%u: %d of %d outputs differ\n", n, wrong,
+              2 * kRounds);
+  return ok && wrong == 0;
+}
+
 bool ExpandCollapseCase(uint32_t n, int rows, std::mt19937& rng) {
   const bool sum = rows > 0;
   const uint32_t r = sum ? (uint32_t)rows : 0;
@@ -169,28 +297,45 @@ bool ExpandCollapseCase(uint32_t n, int rows, std::mt19937& rng) {
   auto* got_h = Device(std::vector<float>(state));
   auto* want_xn = Device(std::vector<float>((std::size_t)n * kDim));
   auto* got_xn = Device(std::vector<float>((std::size_t)n * kDim));
+  const bool ticketed = !sum && n <= 16;
+  md41_v41_ticket ticket{};
   bool ok =
-      (sum ? ds41_v41_hc_expand_sum(x, y, r, h, post, comb, want_h, kHc, kDim,
+      (!ticketed ||
+       (hipMalloc(&ticket.done, sizeof(uint32_t)) == hipSuccess &&
+        hipMemset(ticket.done, 0, sizeof(uint32_t)) == hipSuccess)) &&
+      (sum ? md41_v41_hc_expand_sum(x, y, r, h, post, comb, want_h, kHc, kDim,
                                     n) == 0
-           : ds41_v41_hc_expand(y, h, post, comb, want_h, kHc, kDim, n) == 0) &&
-      ds41_v41_hc_collapse_norm(want_h, pre, norm_w, want_xn, kHc, kDim, eps,
+           : md41_v41_hc_expand(y, h, post, comb, want_h, kHc, kDim, n) == 0) &&
+      md41_v41_hc_collapse_norm(want_h, pre, norm_w, want_xn, kHc, kDim, eps,
                                 n) == 0 &&
-      (sum ? ds41_v41_hc_expand_sum_collapse_norm(x, y, r, h, post, comb, got_h,
+      (sum ? md41_v41_hc_expand_sum_collapse_norm(x, y, r, h, post, comb, got_h,
                                                   pre, norm_w, got_xn, kHc,
                                                   kDim, eps, n) == 0
-           : ds41_v41_hc_expand_collapse_norm(y, h, post, comb, got_h, pre,
-                                              norm_w, got_xn, kHc, kDim, eps,
-                                              n) == 0) &&
+           : md41_v41_hc_expand_collapse_norm(
+                 y, h, post, comb, got_h, pre, norm_w, got_xn, kHc, kDim, eps,
+                 n, ticketed ? &ticket : nullptr) == 0) &&
       hipDeviceSynchronize() == hipSuccess;
+  // The unordered form counts one step for each token.
+  if (ticketed) {
+    uint32_t steps = 0;
+    ok = ok &&
+         hipMemcpy(&steps, ticket.done, sizeof(steps), hipMemcpyDeviceToHost) ==
+             hipSuccess &&
+         steps == n && ticket.count == n;
+    (void)hipFree(ticket.done);
+  }
   const auto wh = Host(want_h, state), gh = Host(got_h, state);
   const auto wx = Host(want_xn, (std::size_t)n * kDim),
              gx = Host(got_xn, (std::size_t)n * kDim);
   const bool same =
       ok && std::memcmp(wh.data(), gh.data(), state * sizeof(float)) == 0 &&
-      std::memcmp(wx.data(), gx.data(), (std::size_t)n * kDim * sizeof(float)) ==
-          0;
+      std::memcmp(wx.data(), gx.data(),
+                  (std::size_t)n * kDim * sizeof(float)) == 0;
   std::printf("hc expand+collapse n=%u rows=%d: %s (state %.2e xn %.2e)\n", n,
-              rows, !ok ? "launch failed" : same ? "identical" : "FAIL",
+              rows,
+              !ok    ? "launch failed"
+              : same ? "identical"
+                     : "FAIL",
               RelErr(gh, wh), RelErr(gx, wx));
   for (float* p :
        {h, y, x, post, comb, pre, norm_w, want_h, got_h, want_xn, got_xn})
@@ -224,16 +369,20 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
   bool ok = true;
   for (uint32_t t = 0; t < n && ok; t += 8) {
     const uint32_t m = std::min(8u, n - t);
-    ok = ds41_v41_matmul_bf16(d_w, d_x + (std::size_t)t * kDim,
+    ok = md41_v41_matmul_bf16(d_w, d_x + (std::size_t)t * kDim,
                               want_l + (std::size_t)t * kExperts, kExperts,
                               kDim, m) == 0;
   }
-  ok = ok &&
-      ds41_v41_route(want_l, d_bias, want_i, want_w, kExperts, kTop, scale,
-                     n) == 0 &&
-      ds41_v41_router_bf16_route(d_w, d_x, got_l, d_bias, got_i, got_w,
-                                 kExperts, kDim, kTop, scale, n) == 0 &&
-      hipDeviceSynchronize() == hipSuccess;
+  // Unordered launches chained by a ticket give the same routes.
+  md41_v41_ticket ticket{};
+  ok = ok && hipMalloc(&ticket.done, sizeof(uint32_t)) == hipSuccess &&
+       hipMemset(ticket.done, 0, sizeof(uint32_t)) == hipSuccess &&
+       md41_v41_route(want_l, d_bias, want_i, want_w, kExperts, kTop, scale, n,
+                      nullptr, 0) == 0 &&
+       md41_v41_router_bf16_route(d_w, d_x, got_l, d_bias, got_i, got_w,
+                                  kExperts, kDim, kTop, scale, n, nullptr,
+                                  nullptr, 0, &ticket) == 0 &&
+       hipDeviceSynchronize() == hipSuccess;
   std::vector<int32_t> wi((std::size_t)n * kTop), gi((std::size_t)n * kTop);
   (void)hipMemcpy(wi.data(), want_i, wi.size() * sizeof(int32_t),
                   hipMemcpyDeviceToHost);
@@ -243,13 +392,87 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
              gl = Host(got_l, (std::size_t)n * kExperts);
   const auto ww = Host(want_w, (std::size_t)n * kTop),
              gw = Host(got_w, (std::size_t)n * kTop);
-  const bool same =
-      ok &&
-      std::memcmp(wl.data(), gl.data(), wl.size() * sizeof(float)) == 0 &&
+  bool same =
+      ok && std::memcmp(wl.data(), gl.data(), wl.size() * sizeof(float)) == 0 &&
       wi == gi &&
       std::memcmp(ww.data(), gw.data(), ww.size() * sizeof(float)) == 0;
   std::printf("router bf16+route n=%u: %s\n", n,
-              !ok ? "launch failed" : same ? "identical" : "FAIL");
+              !ok    ? "launch failed"
+              : same ? "identical"
+                     : "FAIL");
+  // Ranked rows (the store's route_width): both routers again with ranks
+  // 7..12 written beside the routes. Routes and weights stay bit-identical;
+  // each row's first kTop ranks are its ids and the rest distinct experts.
+  constexpr uint32_t kRanks = 12;
+  auto* rw_w = Device(std::vector<float>((std::size_t)n * kTop));
+  auto* rg_w = Device(std::vector<float>((std::size_t)n * kTop));
+  int32_t *rw_i = nullptr, *rg_i = nullptr, *rw_r = nullptr, *rg_r = nullptr;
+  (void)hipMalloc(&rw_i, (std::size_t)n * kTop * sizeof(int32_t));
+  (void)hipMalloc(&rg_i, (std::size_t)n * kTop * sizeof(int32_t));
+  (void)hipMalloc(&rw_r, (std::size_t)n * kRanks * sizeof(int32_t));
+  (void)hipMalloc(&rg_r, (std::size_t)n * kRanks * sizeof(int32_t));
+  const bool rok = ok &&
+                   md41_v41_route(want_l, d_bias, rw_i, rw_w, kExperts, kTop,
+                                  scale, n, rw_r, kRanks) == 0 &&
+                   md41_v41_router_bf16_route(d_w, d_x, got_l, d_bias, rg_i,
+                                              rg_w, kExperts, kDim, kTop, scale,
+                                              n, nullptr, rg_r, kRanks) == 0 &&
+                   hipDeviceSynchronize() == hipSuccess;
+  std::vector<int32_t> ri((std::size_t)n * kTop), gri((std::size_t)n * kTop),
+      rr((std::size_t)n * kRanks), grr((std::size_t)n * kRanks);
+  (void)hipMemcpy(ri.data(), rw_i, ri.size() * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(gri.data(), rg_i, gri.size() * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(rr.data(), rw_r, rr.size() * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(grr.data(), rg_r, grr.size() * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  const auto rww = Host(rw_w, (std::size_t)n * kTop),
+             rgw = Host(rg_w, (std::size_t)n * kTop);
+  bool ranks_ok =
+      rok && ri == wi && gri == wi && rr == grr &&
+      std::memcmp(rww.data(), ww.data(), ww.size() * sizeof(float)) == 0 &&
+      std::memcmp(rgw.data(), ww.data(), ww.size() * sizeof(float)) == 0;
+  for (uint32_t t = 0; t < n && ranks_ok; ++t) {
+    const int32_t* row = rr.data() + (std::size_t)t * kRanks;
+    for (uint32_t j = 0; j < kRanks && ranks_ok; ++j) {
+      ranks_ok = row[j] >= 0 && row[j] < (int32_t)kExperts &&
+                 (j >= kTop || row[j] == wi[(std::size_t)t * kTop + j]);
+      for (uint32_t i = 0; i < j && ranks_ok; ++i)
+        ranks_ok = row[i] != row[j];
+    }
+  }
+  // CPU reference: the ranks are the row's best 12 by the routing choice
+  // sqrt(softplus(logit)) + bias, best first. The tolerance covers only
+  // last-bit differences between the device and host math.
+  const auto bias = Host(d_bias, kExperts);
+  constexpr float kTol = 1e-5f;
+  for (uint32_t t = 0; t < n && ranks_ok; ++t) {
+    const float* lt = wl.data() + (std::size_t)t * kExperts;
+    const auto choice = [&](int32_t e) {
+      const float x = lt[e];
+      return std::sqrt(x > 20.0f ? x : std::log1p(std::exp(x))) + bias[e];
+    };
+    const int32_t* row = rr.data() + (std::size_t)t * kRanks;
+    for (uint32_t j = 1; j < kRanks && ranks_ok; ++j)
+      ranks_ok = choice(row[j]) <= choice(row[j - 1]) + kTol;
+    const float last = choice(row[kRanks - 1]);
+    for (int32_t e = 0; e < (int32_t)kExperts && ranks_ok; ++e)
+      ranks_ok = std::find(row, row + kRanks, e) != row + kRanks ||
+                 choice(e) <= last + kTol;
+  }
+  std::printf("router ranked rows n=%u: %s\n", n,
+              !rok       ? "launch failed"
+              : ranks_ok ? "identical routes, ranks ok"
+                         : "FAIL");
+  (void)hipFree(rw_i);
+  (void)hipFree(rg_i);
+  (void)hipFree(rw_r);
+  (void)hipFree(rg_r);
+  (void)hipFree(rw_w);
+  (void)hipFree(rg_w);
+  same = same && ranks_ok;
   (void)hipFree(d_w);
   (void)hipFree(want_i);
   (void)hipFree(got_i);
@@ -258,25 +481,110 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
   return ok && same;
 }
 
+/* Times one layer's two closes of n tokens, the attention's and the FFN's
+ * with six routed rows, and hashes the state, mixes and collapsed rows they
+ * leave, for comparing kernel builds. */
+void Bench(uint32_t n, std::mt19937& rng) {
+  const float eps = 1e-6f;
+  const std::size_t state = (std::size_t)n * kHc * kDim;
+  /* A repeated random pattern. */
+  const auto fill = [&](std::size_t count, float lo, float hi) {
+    const auto pattern =
+        Random(std::min<std::size_t>(count, 1u << 20), lo, hi, rng);
+    std::vector<float> v(count);
+    for (std::size_t i = 0; i < count; ++i)
+      v[i] = pattern[(i + i / pattern.size() * 7919) % pattern.size()];
+    return Device(v);
+  };
+  float *h = fill(state, -2.0f, 2.0f),
+        *h2 = fill(state, 0.0f, 1.0f),  // keeps the random sequence
+            *attn = fill((std::size_t)n * kDim, -2.0f, 2.0f),
+        *sd = fill((std::size_t)n * kDim, -2.0f, 2.0f),
+        *down6 = fill((std::size_t)n * 6 * kDim, -2.0f, 2.0f),
+        *post = fill((std::size_t)n * kHc, 0.0f, 0.5f),
+        *comb = fill((std::size_t)n * kHc * kHc, 0.0f, 0.25f),
+        *pre = fill((std::size_t)n * kHc, 0.0f, 1.0f),
+        *norm_w = fill(kDim, 0.5f, 1.5f),
+        *fn = fill((std::size_t)kMix * kHc * kDim, -0.05f, 0.05f),
+        *mixes = fill((std::size_t)n * kMix, 0.0f, 1.0f),
+        *xn = fill((std::size_t)n * kDim, 0.0f, 1.0f);
+  uint16_t* half = nullptr;
+  (void)hipMalloc(&half, (std::size_t)n * kDim * sizeof(uint16_t));
+  uint64_t hash = 1469598103934665603ull;
+  const auto add = [&](const void* p, std::size_t bytes) {
+    std::vector<uint32_t> v(bytes / 4);
+    (void)hipMemcpy(v.data(), p, bytes, hipMemcpyDeviceToHost);
+    for (const uint32_t w : v)
+      hash = (hash ^ w) * 1099511628211ull;
+  };
+  const auto layer = [&](bool hashed) {
+    int rc =
+        md41_v41_hc_state_pass(attn, nullptr, 0, post, comb, h, nullptr, pre,
+                               norm_w, xn, half, fn, mixes, kHc, kDim, eps, n);
+    if (hashed) {
+      add(xn, (std::size_t)n * kDim * 4);
+      add(half, (std::size_t)n * kDim * 2);
+      add(mixes, (std::size_t)n * kMix * 4);
+    }
+    rc |= md41_v41_hc_state_pass_deferred(attn, post, comb, sd, down6, 6, post,
+                                          comb, h, pre, norm_w, nullptr, half,
+                                          fn, mixes, kHc, kDim, eps, n);
+    if (hashed) {
+      add(h, state * 4);
+      add(half, (std::size_t)n * kDim * 2);
+      add(mixes, (std::size_t)n * kMix * 4);
+    }
+    return rc;
+  };
+  int rc = layer(true);
+  hipEvent_t start, stop;
+  (void)hipEventCreate(&start);
+  (void)hipEventCreate(&stop);
+  constexpr int kReps = 20;
+  (void)hipEventRecord(start);
+  for (int i = 0; i < kReps; ++i)
+    rc |= layer(false);
+  (void)hipEventRecord(stop);
+  (void)hipEventSynchronize(stop);
+  float ms = 0.0f;
+  (void)hipEventElapsedTime(&ms, start, stop);
+  std::printf("hc closes n=%u %.3f ms a layer hash %016llx%s\n", n, ms / kReps,
+              (unsigned long long)hash, rc ? " FAILED" : "");
+  for (float* p :
+       {h, h2, attn, sd, down6, post, comb, pre, norm_w, fn, mixes, xn})
+    (void)hipFree(p);
+  (void)hipFree(half);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
     std::printf("no HIP device\n");
     return 77;
   }
   std::mt19937 rng(41);
+  /* --bench N: timing and output hash only. */
+  if (argc == 3 && !std::strcmp(argv[1], "--bench")) {
+    Bench((uint32_t)std::atoi(argv[2]), rng);
+    return 0;
+  }
   bool ok = true;
   for (uint32_t n : {16u, 37u})
     for (int rows : {-1, 0, 6})
       ok = Case(n, rows, rng) && ok;
-  for (uint32_t n : {2u, 5u, 6u, 9u, 16u})
+  for (uint32_t n : {16u, 37u})
+    ok = DeferredCase(n, rng) && ok;
+  for (uint32_t n : {2u, 5u, 6u, 9u, 16u, 17u, 20u, 40u})
     ok = MixCase(n, rng) && ok;
-  for (uint32_t n : {1u, 4u, 8u})
+  for (uint32_t n : {1u, 5u, 16u})
+    ok = OverlappedMixCase(n, rng) && ok;
+  /* Up to 16 tokens take the split kernels, more the one-block form. */
+  for (uint32_t n : {1u, 4u, 8u, 16u, 17u})
     for (int rows : {0, 6})
       ok = ExpandCollapseCase(n, rows, rng) && ok;
-  for (uint32_t n : {1u, 4u, 8u, 16u})
+  for (uint32_t n : {1u, 2u, 3u, 4u, 5u, 8u, 13u, 16u, 32u})
     ok = RouterFusedCase(n, rng) && ok;
   return ok ? 0 : 1;
 }

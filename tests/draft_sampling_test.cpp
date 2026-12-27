@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,7 @@ void Top8() {
                 hipSuccess &&
             hipMemcpy(db, bias.data(), size * sizeof(float),
                       hipMemcpyHostToDevice) == hipSuccess &&
-            ds41_v41_top8_bias(dx, db, size, di, dv) == 0,
+            md41_v41_top8_bias(dx, db, size, di, dv) == 0,
         "top8 launch");
   std::array<int32_t, 8> ids;
   std::array<float, 8> values;
@@ -69,11 +70,11 @@ void Top8() {
 }
 
 void Sampler() {
-  using gufo::models::deepseek_v41_flash::DsparkSamplerBridge;
+  using gufo::models::deepseek41_multidrive::DsparkSamplerBridge;
   using gufo::sampling::SamplerState;
   const std::array<float, 10> logits{-0.5F, 0.1F,  -1.F, 0.2F, -0.7F,
                                      0.3F,  -0.2F, 0.F,  1.F,  0.8F};
-  ds41_dspark_candidates candidates{};
+  md41_dspark_candidates candidates{};
   for (uint32_t i = 0; i < DS41_DSPARK_CANDIDATES; ++i) {
     candidates.ids[i] = static_cast<int32_t>(i);
     candidates.logits[i] = -0.1F * i;
@@ -122,7 +123,7 @@ void Sampler() {
 // Device q: temperature softmax of the biased top eight in 2^-24 units, the
 // draw following those masses, and exact target recovery via Retain/Verify.
 void DeviceProposal() {
-  using gufo::models::deepseek_v41_flash::DsparkSamplerBridge;
+  using gufo::models::deepseek41_multidrive::DsparkSamplerBridge;
   using gufo::sampling::SamplerState;
   constexpr uint32_t size = 4096, units = 1U << 24;
   std::vector<float> x(size, -30.F), bias(size, 0.F);
@@ -134,14 +135,14 @@ void DeviceProposal() {
   float *dx = nullptr, *db = nullptr, *dv = nullptr;
   int32_t *di = nullptr, *dt = nullptr;
   uint32_t* dd = nullptr;
-  ds41_v41_proposal* dq = nullptr;
+  md41_v41_proposal* dq = nullptr;
   Check(hipMalloc(&dx, size * 4) == hipSuccess &&
             hipMalloc(&db, size * 4) == hipSuccess &&
             hipMalloc(&dv, 32) == hipSuccess &&
             hipMalloc(&di, 32) == hipSuccess &&
             hipMalloc(&dt, 4) == hipSuccess &&
             hipMalloc(&dd, 4) == hipSuccess &&
-            hipMalloc(&dq, sizeof(ds41_v41_proposal)) == hipSuccess,
+            hipMalloc(&dq, sizeof(md41_v41_proposal)) == hipSuccess,
         "proposal allocation");
   Check(
       hipMemcpy(dx, x.data(), size * 4, hipMemcpyHostToDevice) == hipSuccess &&
@@ -149,11 +150,11 @@ void DeviceProposal() {
               hipSuccess,
       "proposal upload");
   const auto run = [&](uint32_t draw, float temperature) {
-    ds41_v41_proposal q{};
+    md41_v41_proposal q{};
     int32_t token = -2;
     Check(
         hipMemcpy(dd, &draw, 4, hipMemcpyHostToDevice) == hipSuccess &&
-            ds41_v41_propose_top8(dx, db, size, di, dv, dd, temperature, dq,
+            md41_v41_propose_top8(dx, db, size, di, dv, dd, temperature, dq,
                                   dt) == 0 &&
             hipMemcpy(&q, dq, sizeof(q), hipMemcpyDeviceToHost) == hipSuccess &&
             hipMemcpy(&token, dt, 4, hipMemcpyDeviceToHost) == hipSuccess,
@@ -278,7 +279,7 @@ void MarkovFused() {
   float *dx = nullptr, *dl = nullptr, *cv = nullptr, *tv = nullptr;
   int32_t *ci = nullptr, *ids = nullptr, *tok = nullptr;
   uint32_t* dd = nullptr;
-  ds41_v41_proposal* dq = nullptr;
+  md41_v41_proposal* dq = nullptr;
   Check(hipMalloc(&dw, w.size() * 2) == hipSuccess &&
             hipMalloc(&dx, rank * 4) == hipSuccess &&
             hipMalloc(&dl, n * 4) == hipSuccess &&
@@ -288,7 +289,7 @@ void MarkovFused() {
             hipMalloc(&ids, 32) == hipSuccess &&
             hipMalloc(&tok, 16) == hipSuccess &&
             hipMalloc(&dd, 4) == hipSuccess &&
-            hipMalloc(&dq, sizeof(ds41_v41_proposal)) == hipSuccess,
+            hipMalloc(&dq, sizeof(md41_v41_proposal)) == hipSuccess,
         "markov allocation");
   const uint32_t zero = 0;
   Check(hipMemcpy(dw, w.data(), w.size() * 2, hipMemcpyHostToDevice) ==
@@ -301,7 +302,7 @@ void MarkovFused() {
         "markov upload");
   const auto* w16 = reinterpret_cast<const uint16_t*>(dw);
   int32_t tokens[4] = {-2, -2, -2, -2};
-  Check(ds41_v41_markov_argmax(w16, dx, dl, n, cv, ci, tok, 2) == 0 &&
+  Check(md41_v41_markov_argmax(w16, dx, dl, n, cv, ci, tok, 2) == 0 &&
             hipMemcpy(tokens, tok, sizeof(tokens), hipMemcpyDeviceToHost) ==
                 hipSuccess &&
             tokens[2] == 9,
@@ -315,16 +316,16 @@ void MarkovFused() {
     ref[t] = logits[t] - 1e9;
   std::stable_sort(order.begin(), order.end(),
                    [&](int32_t a, int32_t b) { return ref[a] > ref[b]; });
-  Check(ds41_v41_markov_argmax(w16, dx, dl, n, cv, ci, tok, 1) == 0 &&
+  Check(md41_v41_markov_argmax(w16, dx, dl, n, cv, ci, tok, 1) == 0 &&
             hipMemcpy(tokens, tok, sizeof(tokens), hipMemcpyDeviceToHost) ==
                 hipSuccess &&
             tokens[1] == order[0],
         "fused argmax");
-  ds41_v41_proposal q{};
+  md41_v41_proposal q{};
   std::array<int32_t, 8> top{};
   std::array<float, 8> top_v{};
   Check(
-      ds41_v41_markov_propose(w16, dx, dl, n, cv, ci, ids, tv, dd, 1.F, dq,
+      md41_v41_markov_propose(w16, dx, dl, n, cv, ci, ids, tv, dd, 1.F, dq,
                               tok) == 0 &&
           hipMemcpy(top.data(), ids, 32, hipMemcpyDeviceToHost) == hipSuccess &&
           hipMemcpy(top_v.data(), tv, 32, hipMemcpyDeviceToHost) ==
@@ -390,14 +391,14 @@ void Confidence() {
         "confidence upload");
   float got[rows] = {};
   Check(
-      ds41_v41_dspark_confidence(dh, dp, dx, dw, db, dim, rank, row, out) ==
+      md41_v41_dspark_confidence(dh, dp, dx, dw, db, dim, rank, row, out) ==
               0 &&
           hipMemcpy(got, out, sizeof(got), hipMemcpyDeviceToHost) == hipSuccess,
       "confidence launch");
   Check(std::abs(got[row] - ref) < 1e-5,
         "confidence matches the FP64 reference");
   Check(
-      ds41_v41_dspark_confidence(dh, dp, dx, dw, nullptr, dim, rank, row,
+      md41_v41_dspark_confidence(dh, dp, dx, dw, nullptr, dim, rank, row,
                                  out) == 0 &&
           hipMemcpy(got, out, sizeof(got), hipMemcpyDeviceToHost) == hipSuccess,
       "confidence launch without bias");
@@ -421,10 +422,10 @@ void DeviceTargetDraw() {
   };
   float* dl = nullptr;
   void* scratch = nullptr;
-  ds41_v41_proposal* dq = nullptr;
+  md41_v41_proposal* dq = nullptr;
   Check(hipMalloc(&dl, n * 4) == hipSuccess &&
             hipMalloc(&scratch, DS41_V41_SAMPLE_SCRATCH_BYTES) == hipSuccess &&
-            hipMalloc(&dq, sizeof(ds41_v41_proposal)) == hipSuccess,
+            hipMalloc(&dq, sizeof(md41_v41_proposal)) == hipSuccess,
         "target draw allocation");
   uint32_t accepted = 0, rejected = 0, plain = 0;
   for (uint32_t trial = 0; trial < 240; ++trial) {
@@ -447,7 +448,7 @@ void DeviceTargetDraw() {
               hipSuccess,
           "target draw upload");
     const bool propose = trial % 2 == 1;
-    ds41_v41_proposal q{};
+    md41_v41_proposal q{};
     std::vector<gufo::sampling::TokenId> ids;
     std::vector<float> probabilities;
     if (propose) {
@@ -488,8 +489,8 @@ void DeviceTargetDraw() {
     const double u = device.Uniform();
     const uint64_t after_one = device.rng_state();
     const double u2 = device.Uniform();
-    ds41_v41_sample_result r{};
-    Check(ds41_v41_sample_row(dl, n, propose ? dq : nullptr, nullptr,
+    md41_v41_sample_result r{};
+    Check(md41_v41_sample_row(dl, n, propose ? dq : nullptr, nullptr,
                               temperature, u, u2, scratch, &r) == 0,
           "target draw launch");
     Check(!r.degenerate, "target draw is not degenerate");
@@ -515,8 +516,8 @@ void DeviceTargetDraw() {
   Check(
       hipMemcpy(dl, logits.data(), n * 4, hipMemcpyHostToDevice) == hipSuccess,
       "target draw upload");
-  ds41_v41_sample_result r{};
-  Check(ds41_v41_sample_row(dl, n, nullptr, nullptr, 1.F, .5, .5, scratch,
+  md41_v41_sample_result r{};
+  Check(md41_v41_sample_row(dl, n, nullptr, nullptr, 1.F, .5, .5, scratch,
                             &r) == 0 &&
             r.degenerate && r.argmax == 77,
         "single-token rows are degenerate");
@@ -543,11 +544,11 @@ void MaskedTargetDraw() {
   float* dl = nullptr;
   uint32_t* dm = nullptr;
   void* scratch = nullptr;
-  ds41_v41_proposal* dq = nullptr;
+  md41_v41_proposal* dq = nullptr;
   Check(hipMalloc(&dl, n * 4) == hipSuccess &&
             hipMalloc(&dm, words * 4) == hipSuccess &&
             hipMalloc(&scratch, DS41_V41_SAMPLE_SCRATCH_BYTES) == hipSuccess &&
-            hipMalloc(&dq, sizeof(ds41_v41_proposal)) == hipSuccess,
+            hipMalloc(&dq, sizeof(md41_v41_proposal)) == hipSuccess,
         "masked draw allocation");
   uint32_t accepted = 0, rejected = 0, plain = 0, excluded_head = 0;
   for (uint32_t trial = 0; trial < 240; ++trial) {
@@ -589,7 +590,7 @@ void MaskedTargetDraw() {
                   hipSuccess,
           "masked draw upload");
     const bool propose = trial % 2 == 1 || trial % 5 == 0;
-    ds41_v41_proposal q{};
+    md41_v41_proposal q{};
     std::vector<gufo::sampling::TokenId> ids;
     std::vector<float> probabilities;
     if (propose) {
@@ -630,8 +631,8 @@ void MaskedTargetDraw() {
     const double u = device.Uniform();
     const uint64_t after_one = device.rng_state();
     const double u2 = device.Uniform();
-    ds41_v41_sample_result r{};
-    Check(ds41_v41_sample_row(dl, n, propose ? dq : nullptr, dm, temperature, u,
+    md41_v41_sample_result r{};
+    Check(md41_v41_sample_row(dl, n, propose ? dq : nullptr, dm, temperature, u,
                               u2, scratch, &r) == 0,
           "masked draw launch");
     if (r.degenerate)
@@ -661,9 +662,9 @@ void MaskedTargetDraw() {
   Check(hipMemcpy(dm, mask.data(), words * 4, hipMemcpyHostToDevice) ==
             hipSuccess,
         "masked draw upload");
-  ds41_v41_sample_result r{};
+  md41_v41_sample_result r{};
   Check(
-      ds41_v41_sample_row(dl, n, nullptr, dm, 1.F, .5, .5, scratch, &r) == 0 &&
+      md41_v41_sample_row(dl, n, nullptr, dm, 1.F, .5, .5, scratch, &r) == 0 &&
           r.degenerate,
       "single-token masks are degenerate");
   for (void* ptr : {static_cast<void*>(dl), static_cast<void*>(dm), scratch,
@@ -676,7 +677,7 @@ void MaskedTargetDraw() {
 // packed mask for the current state, and withdraws it while a grammar admits
 // every token, with filters, or with logprobs.
 void GrammarDeviceMask() {
-  using gufo::models::deepseek_v41_flash::DsparkSamplerBridge;
+  using gufo::models::deepseek41_multidrive::DsparkSamplerBridge;
   using gufo::sampling::ConstraintVocabulary;
   using gufo::sampling::JsonConstraint;
   using gufo::sampling::SamplerState;
@@ -722,7 +723,7 @@ void GrammarDeviceMask() {
 // Logprobs observe the raw target distribution without changing draws, and
 // keep every selection on host logits.
 void Logprobs() {
-  using gufo::models::deepseek_v41_flash::DsparkSamplerBridge;
+  using gufo::models::deepseek41_multidrive::DsparkSamplerBridge;
   using gufo::sampling::SamplerState;
   using gufo::sampling::SamplingConfig;
   constexpr std::array<float, 3> logits{2, 1, -1};
@@ -750,6 +751,102 @@ void Logprobs() {
           "a greedy request that observes logprobs keeps the greedy step");
   }
 }
+// A TP2 rank without the drafter adopts its peer's verification of a sampled
+// block: it records the same tokens from the same target rows and takes the
+// peer's RNG state, so its sampler matches the drafting rank's exactly
+// (history, RNG, logprobs) and every later draw agrees.
+void TpAdoption() {
+  using gufo::models::deepseek41_multidrive::DsparkSamplerBridge;
+  using gufo::sampling::SamplerState;
+  using gufo::sampling::SamplingConfig;
+  const std::array<std::array<float, 10>, 3> rows{{
+      {-0.5F, 0.1F, -1.F, 0.2F, -0.7F, 0.3F, -0.2F, 0.F, 1.F, 0.8F},
+      {0.4F, -0.3F, 0.9F, 0.F, 0.2F, -1.F, 0.5F, 0.1F, -0.2F, 0.3F},
+      {1.2F, 0.7F, -0.4F, 0.6F, 0.F, 0.3F, -0.8F, 0.2F, 0.5F, -0.1F},
+  }};
+  md41_dspark_candidates candidates{};
+  for (uint32_t i = 0; i < DS41_DSPARK_CANDIDATES; ++i) {
+    candidates.ids[i] = static_cast<int32_t>(i);
+    candidates.logits[i] = -0.1F * i;
+  }
+  for (const bool logprobs : {false, true}) {
+    for (std::int64_t seed = 1; seed <= 64; ++seed) {
+      SamplingConfig config;
+      config.temperature = 0.8F;
+      config.repeat_penalty = 1.1F;  // history shapes later draws
+      config.seed = seed;
+      if (logprobs)
+        config.logprobs = 2;
+      DsparkSamplerBridge drafter{SamplerState(config)};
+      DsparkSamplerBridge peer{SamplerState(config)};
+      const auto* d = drafter.hook();
+      const auto* p = peer.hook();
+      Check((p->adopt != nullptr) == logprobs,
+            "adopt records rows only for logprobs");
+      // The drafter proposes two drafts, verifies them and draws the token
+      // after the accepted prefix, as finish does.
+      int drafts[2];
+      for (uint32_t row = 0; row < 2; ++row)
+        drafts[row] = d->propose(d->ctx, row, &candidates);
+      std::vector<int> tokens;
+      uint32_t row = 0;
+      for (; row < 2; ++row) {
+        const int token = d->verify(d->ctx, row, rows[row].data(),
+                                    rows[row].size(), drafts[row]);
+        tokens.push_back(token);
+        if (token != drafts[row])
+          break;
+      }
+      if (row == 2)
+        tokens.push_back(d->sample(d->ctx, rows[2].data(), rows[2].size()));
+      // The peer adopts each token from the row it was drawn from.
+      for (size_t i = 0; i < tokens.size(); ++i) {
+        if (p->adopt)
+          p->adopt(p->ctx, rows[i].data(), rows[i].size(), tokens[i]);
+        else
+          p->accept(p->ctx, tokens[i]);
+      }
+      p->set_rng(p->ctx, d->rng(d->ctx));
+      Check(peer.rng_state() == drafter.rng_state(), "adopted RNG state");
+      Check(peer.logprobs().size() == drafter.logprobs().size(),
+            "adopted logprobs count");
+      for (size_t i = 0; i < peer.logprobs().size(); ++i)
+        Check(peer.logprobs()[i].selected.token ==
+                      drafter.logprobs()[i].selected.token &&
+                  peer.logprobs()[i].selected.logprob ==
+                      drafter.logprobs()[i].selected.logprob,
+              "adopted logprobs match the drafter's");
+      // Later draws agree: same history (penalties) and RNG.
+      for (uint32_t i = 0; i < 4; ++i)
+        Check(p->sample(p->ctx, rows[i % 3].data(), rows[i % 3].size()) ==
+                  d->sample(d->ctx, rows[i % 3].data(), rows[i % 3].size()),
+              "draws after adoption agree");
+    }
+  }
+  // A constraint's runtime failure is mirrored; any other one is not.
+  DsparkSamplerBridge bridge{SamplerState({.temperature = 1.F, .seed = 5})};
+  const auto* h = bridge.hook();
+  int kind = 0;
+  try {
+    throw gufo::sampling::ConstraintRuntimeError("grammar");
+  } catch (...) {
+    kind = h->failure(h->ctx);
+  }
+  Check(kind == 2, "a constraint failure is kind 2");
+  try {
+    throw std::runtime_error("other");
+  } catch (...) {
+    kind = h->failure(h->ctx);
+  }
+  Check(kind == 1, "another failure is kind 1");
+  bool raised = false;
+  try {
+    h->raise(h->ctx, "peer grammar");
+  } catch (const gufo::sampling::ConstraintRuntimeError& error) {
+    raised = std::string(error.what()) == "peer grammar";
+  }
+  Check(raised, "raise throws the peer's constraint failure");
+}
 }  // namespace
 
 int main() {
@@ -765,10 +862,11 @@ int main() {
   DeviceTargetDraw();
   MaskedTargetDraw();
   GrammarDeviceMask();
+  TpAdoption();
   std::puts(
       "PASS: logprobs, post-Markov top8, fused Markov selection, learned "
       "confidence, "
       "device target draws, masked device draws, grammar masks, device q, "
       "exact sampled "
-      "correction and seeded replay");
+      "correction, seeded replay and TP2 adoption");
 }

@@ -1,197 +1,222 @@
 #!/usr/bin/env python3
-"""Write DeepSeek V4.1 chat-template goldens from the official encoder.
+"""Renders chat parity cases with an official DeepSeek V4.1 Flash encoding.py.
 
-Runs the official ``encoding/encoding.py`` (DeepSeek-V4.1-Flash-1017) over a
-fixed set of conversations and writes each case's input, in the shape the
-compiled renderer takes, together with the prompt the official encoder
-produces. Serving conventions follow deepseek-recipe: request tools go into a
-leading system message (an empty one is inserted when the conversation has
-none) and the ``developer`` role is a system message.
+Reads a fixture's cases, renders each with the encoder, and writes the
+fixture with each `expected` prompt. An encoder that tracks control tokens
+(-1214) also gives each case `special_spans`, the prompt's control-token byte
+ranges. `--check` renders again and fails when the file differs.
 
-  python3 -I tools/ds41/chat_goldens.py --encoding PATH/encoding.py \
-      --output tests/models/deepseek_v41_flash/fixtures/encoding-1017.json
+  chat_goldens.py --encoder encoding.py --source 'repo revision' \
+      --cases cases.json --out encoding-RELEASE.json [--check]
+
+`--template` checks a GGUF chat template against a fixture instead: it
+renders each case with the template (Jinja2, as Hugging Face transformers
+does), and a thinking prompt at every API reasoning effort, and fails unless
+every prompt equals the case's `expected` and every effort gets the
+formatter's budget. A template is pinned in `kPinnedTemplates` only when it
+passes for its release.
+
+  chat_goldens.py --template chat_template.jinja --out encoding-RELEASE.json
+
+A message holds what Gufo's API layer turns a request into: `content`, with
+`images` as byte offsets into it, as ChatMessage has it. `official_content`
+sends the encoder the same message as content blocks instead.
 """
-from __future__ import annotations
-
 import argparse
 import copy
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+import sys
 
-WEATHER = {
-    "name": "get_weather",
-    "description": "Current weather for a city.",
-    "parameters": {
-        "type": "object",
-        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-        "required": ["city"],
-    },
-}
-SEARCH = {
-    "name": "search",
-    "description": "Search the web — returns snippets.",
-    "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "filters": {"type": "object"}}},
-    "strict": True,
-}
+SCHEMA = "gufo.ds41-chat-goldens.v1"
+CONVENTIONS = ("deepseek-recipe: request tools in a leading system message; "
+               "developer is system")
+EFFORTS = {"low": "low", "max": "max", None: "high", "high": "high"}
+# The budget the formatter writes for each API effort (EffortBudget).
+EFFORT_BUDGETS = {"minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
 
 
-def image(url: str) -> dict:
-    return {"type": "image_url", "image_url": {"url": url}}
-
-
-def text(value: str) -> dict:
-    return {"type": "text", "text": value}
-
-
-def call(call_id: str, name: str, arguments: dict) -> dict:
-    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
-
-
-CASES = [
-    {"name": "chat_single", "thinking": False, "messages": [{"role": "user", "content": "Hello!"}]},
-    {"name": "thinking_default_effort", "thinking": True, "messages": [{"role": "user", "content": "What is 2+2?"}]},
-    {"name": "thinking_low_system", "thinking": True, "effort": "low",
-     "messages": [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Explain RoPE."}]},
-    {"name": "thinking_max_history", "thinking": True, "effort": "max", "messages": [
-        {"role": "user", "content": "Pick a number."},
-        {"role": "assistant", "reasoning_content": "Any number works.", "content": "7"},
-        {"role": "user", "content": "Double it."}]},
-    {"name": "chat_history_system", "thinking": False, "messages": [
-        {"role": "system", "content": "Answer in French."},
-        {"role": "user", "content": "Hi"},
-        {"role": "assistant", "content": "Bonjour !"},
-        {"role": "user", "content": "How are you?"}]},
-    {"name": "tools_thinking_parallel", "thinking": True, "tools": [WEATHER, SEARCH], "messages": [
-        {"role": "system", "content": "Use tools when helpful."},
-        {"role": "user", "content": "Weather in Rome and news about it?"},
-        {"role": "assistant", "reasoning_content": "Two independent calls.", "content": "",
-         "tool_calls": [call("call_a", "get_weather", {"city": "Rome", "days": 2}),
-                        call("call_b", "search", {"query": "Rome news", "filters": {"lang": "it", "max": 3}})]},
-        {"role": "tool", "tool_call_id": "call_b", "content": "Snippet: Colosseum restored."},
-        {"role": "tool", "tool_call_id": "call_a", "content": "{\"temp\": 21}"}]},
-    {"name": "tools_chat_no_system", "thinking": False, "tools": [WEATHER],
-     "messages": [{"role": "user", "content": "Weather in Oslo?"}]},
-    {"name": "mid_conversation_system", "thinking": True, "messages": [
-        {"role": "system", "content": "Be helpful."},
-        {"role": "user", "content": "Tell me a fact."},
-        {"role": "assistant", "reasoning_content": "Pick something simple.", "content": "Water boils at 100 °C."},
-        {"role": "system", "content": "From now on answer in one word."},
-        {"role": "user", "content": "And ice?"}]},
-    {"name": "tool_result_then_user", "thinking": True, "tools": [WEATHER], "messages": [
-        {"role": "user", "content": "Weather in Paris?"},
-        {"role": "assistant", "reasoning_content": "Call the tool.", "content": "",
-         "tool_calls": [call("c1", "get_weather", {"city": "Paris"})]},
-        {"role": "tool", "tool_call_id": "c1", "content": "Sunny, 25°C"},
-        {"role": "user", "content": "Thanks, and tomorrow?"}]},
-    {"name": "developer_role", "thinking": False, "messages": [
-        {"role": "developer", "content": "Reply with JSON only."}, {"role": "user", "content": "List two colors."}]},
-    {"name": "assistant_last", "thinking": False, "messages": [
-        {"role": "user", "content": "Say hi."}, {"role": "assistant", "content": "Hi!"}]},
-    {"name": "unicode_and_escapes", "thinking": True, "effort": "high", "tools": [SEARCH], "messages": [
-        {"role": "user", "content": "日本語で \"quotes\" and \\backslash\\ \n new line?"},
-        {"role": "assistant", "reasoning_content": "", "content": "",
-         "tool_calls": [call("x", "search", {"query": "引用 \"x\"", "filters": {"tags": ["a", "b"], "n": 1.5, "ok": True}})]},
-        {"role": "tool", "tool_call_id": "x", "content": "no results"}]},
-    {"name": "image_between_text", "thinking": False, "messages": [
-        {"role": "user", "content": [text("第一张图"), image("a.png"), text("有什么内容？")]}]},
-    {"name": "images_only_then_text", "thinking": True, "messages": [
-        {"role": "user", "content": [image("a.png"), image("b.png")]},
-        {"role": "assistant", "reasoning_content": "Two pictures.", "content": "Two pictures."},
-        {"role": "user", "content": [text("Compare them."), image("c.png")]}]},
-    {"name": "image_tool_result", "thinking": True, "tools": [SEARCH], "messages": [
-        {"role": "user", "content": "Find a photo of Rome."},
-        {"role": "assistant", "reasoning_content": "Search.", "content": "",
-         "tool_calls": [call("s1", "search", {"query": "Rome photo"})]},
-        {"role": "tool", "tool_call_id": "s1", "content": [text("Top result:"), image("rome.jpg")]},
-        {"role": "user", "content": [image("mine.jpg"), text("Is it like mine?")]}]},
-]
-
-
-def load_encoder(path: Path):
-    spec = importlib.util.spec_from_file_location("ds41_official_encoding", path)
+def load_encoder(path):
+    spec = importlib.util.spec_from_file_location("ds41_encoding", path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-def official_messages(case: dict) -> list:
-    """The case as the official encoder takes it, with deepseek-recipe serving conventions."""
-    messages = copy.deepcopy(case["messages"])
-    for message in messages:
-        if message["role"] == "developer":
-            message["role"] = "system"
-    if case.get("tools"):
+def blocks_of(message):
+    if "official_content" in message:
+        return copy.deepcopy(message["official_content"])
+    images = message.get("images")
+    if not images:
+        return message.get("content", "")
+    raw = message.get("content", "").encode()
+    blocks, cursor = [], 0
+    for offset in images:
+        if offset > cursor:
+            blocks.append({"type": "text", "text": raw[cursor:offset].decode()})
+        blocks.append({"type": "image_url", "image_url": {"url": f"image-{len(blocks)}"}})
+        cursor = offset
+    if cursor < len(raw):
+        blocks.append({"type": "text", "text": raw[cursor:].decode()})
+    return blocks
+
+
+def official_message(message):
+    role = "system" if message["role"] == "developer" else message["role"]
+    out = {"role": role, "content": blocks_of(message)}
+    if "reasoning_content" in message:
+        out["reasoning_content"] = message["reasoning_content"]
+    if "tool_call_id" in message:
+        out["tool_call_id"] = message["tool_call_id"]
+    if message.get("tool_calls"):
+        out["tool_calls"] = [{
+            "id": call["id"],
+            "type": "function",
+            "function": {"name": call["name"], "arguments": {
+                arg["name"]: arg["value"] if arg["is_string"] else json.loads(arg["value"])
+                for arg in call["arguments"]}},
+        } for call in message["tool_calls"]]
+    return out
+
+
+def official_messages(case):
+    messages = [official_message(m) for m in case["messages"]]
+    if case["tools"]:
         if messages[0]["role"] != "system":
             messages.insert(0, {"role": "system", "content": ""})
-        messages[0]["tools"] = [{"type": "function", "function": tool} for tool in case["tools"]]
+        messages[0]["tools"] = [{"type": "function", "function": json.loads(t["definition_json"])}
+                                for t in case["tools"]]
     return messages
 
 
-def renderer_input(case: dict) -> dict:
-    """The case in the compiled renderer's message shape."""
-    messages = []
-    for message in case["messages"]:
-        content = message.get("content", "")
-        out = {"role": message["role"], "content": content}
-        if isinstance(content, list):
-            # The HTTP parsers append text parts and place each image at the
-            # current end of the text.
-            out["content"], out["images"] = "", []
-            for block in content:
-                if block["type"] == "text":
-                    out["content"] += block["text"]
-                else:
-                    out["images"].append(len(out["content"].encode()))
-        if "reasoning_content" in message:
-            out["reasoning_content"] = message["reasoning_content"]
-        if "tool_call_id" in message:
-            out["tool_call_id"] = message["tool_call_id"]
-        if message.get("tool_calls"):
-            out["tool_calls"] = []
-            for tool_call in message["tool_calls"]:
-                arguments = json.loads(tool_call["function"]["arguments"])
-                out["tool_calls"].append({
-                    "id": tool_call["id"],
-                    "name": tool_call["function"]["name"],
-                    "arguments": [
-                        {"name": key, "is_string": isinstance(value, str),
-                         "value": value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}
-                        for key, value in arguments.items()
-                    ],
-                })
-        messages.append(out)
-    tools = [{"name": tool["name"], "definition_json": json.dumps(tool, ensure_ascii=False, separators=(",", ":"))}
-             for tool in case.get("tools", [])]
-    return {"messages": messages, "tools": tools}
+def byte_spans(prompt):
+    """UTF-8 byte ranges of the prompt's control tokens, if the encoder tracks them."""
+    spans = getattr(prompt, "special_spans", None)
+    if spans is None:
+        return None
+    ends = [0]
+    for char in str(prompt):
+        ends.append(ends[-1] + len(char.encode()))
+    return [[ends[start], ends[end]] for start, end in spans]
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--encoding", type=Path, required=True, help="official encoding/encoding.py")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    encoder = load_encoder(args.encoding)
-    cases = []
-    for case in CASES:
-        prompt = encoder.encode_messages(
-            official_messages(case), thinking_mode="thinking" if case["thinking"] else "chat",
-            reasoning_effort=case.get("effort"))
-        cases.append({"name": case["name"], "thinking": case["thinking"], "effort": case.get("effort"),
-                      **renderer_input(case), "expected": prompt})
-    fixture = {
-        "schema": "gufo.ds41-chat-goldens.v1",
-        "source": "deepseek-ai/DeepSeek-V4.1-Flash-1017 encoding/encoding.py",
-        "encoding_sha256": hashlib.sha256(args.encoding.read_bytes()).hexdigest(),
-        "conventions": "deepseek-recipe: request tools in a leading system message; developer is system",
-        "cases": cases,
+def render(encoder, case):
+    prompt = encoder.encode_messages(
+        official_messages(case),
+        thinking_mode="thinking" if case["thinking"] else "chat",
+        reasoning_effort=EFFORTS[case["effort"]],
+    )
+    return str(prompt), byte_spans(prompt)
+
+
+def generate(encoder, source, encoder_sha256, cases):
+    out = {
+        "schema": SCHEMA,
+        "source": source,
+        "encoding_sha256": encoder_sha256,
+        "conventions": CONVENTIONS,
+        "cases": [],
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(fixture, ensure_ascii=False, indent=2) + "\n")
-    print(f"wrote {len(cases)} cases to {args.output}")
-    return 0
+    for case in cases:
+        rendered, spans = render(encoder, case)
+        entry = {k: v for k, v in case.items() if k not in ("expected", "special_spans")}
+        entry["expected"] = rendered
+        if spans is not None:
+            entry["special_spans"] = spans
+        out["cases"].append(entry)
+    return out
+
+
+def check_template(template_path, fixture_path):
+    """Renders a fixture's cases with a Jinja chat template; returns the mismatches."""
+    import jinja2
+    import jinja2.ext
+    import jinja2.sandbox
+
+    def raise_exception(message):
+        raise jinja2.TemplateError(message)
+
+    def tojson(value, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
+        return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent,
+                          separators=separators, sort_keys=sort_keys)
+
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
+    env.filters["tojson"] = tojson
+    env.globals["raise_exception"] = raise_exception
+    with open(template_path) as f:
+        template = env.from_string(f.read())
+    with open(fixture_path) as f:
+        cases = json.load(f)["cases"]
+    mismatches = []
+    for case in cases:
+        messages = official_messages(case)
+        try:
+            rendered = template.render(
+                messages=messages,
+                thinking_mode="thinking" if case["thinking"] else "chat",
+                reasoning_effort=EFFORTS[case["effort"]],
+                add_generation_prompt=messages[-1]["role"] != "assistant")
+        except jinja2.TemplateError as error:
+            mismatches.append(f"{case['name']}: {error}")
+            continue
+        if rendered != case["expected"]:
+            at = next((i for i, (a, b) in enumerate(zip(rendered, case["expected"]))
+                       if a != b), min(len(rendered), len(case["expected"])))
+            mismatches.append(f"{case['name']}: differs at character {at}: "
+                              f"{case['expected'][at:at + 40]!r} != {rendered[at:at + 40]!r}")
+    for effort, budget in EFFORT_BUDGETS.items():
+        want = f"Reasoning Effort: {budget} "
+        try:
+            rendered = template.render(
+                messages=[{"role": "user", "content": "hi"}], thinking_mode="thinking",
+                reasoning_effort=effort, add_generation_prompt=True)
+        except jinja2.TemplateError as error:
+            mismatches.append(f"effort {effort}: {error}")
+            continue
+        if want not in rendered:
+            mismatches.append(f"effort {effort}: no {want!r} in the prompt")
+    return len(cases) + len(EFFORT_BUDGETS), mismatches
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--encoder")
+    parser.add_argument("--template")
+    parser.add_argument("--source")
+    parser.add_argument("--cases")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if args.template:
+        if args.encoder or args.source or args.cases or args.check:
+            parser.error("--template takes only --out")
+        count, mismatches = check_template(args.template, args.out)
+        for mismatch in mismatches:
+            print(mismatch, file=sys.stderr)
+        if mismatches:
+            sys.exit(f"{args.template}: {len(mismatches)} of {count} cases differ from {args.out}")
+        print(f"{args.template}: {count} cases match {args.out} and the formatter's efforts")
+        return
+    if not (args.encoder and args.source and args.cases):
+        parser.error("--encoder, --source and --cases are required without --template")
+    with open(args.encoder, "rb") as f:
+        encoder_sha256 = hashlib.sha256(f.read()).hexdigest()
+    with open(args.cases) as f:
+        cases = json.load(f)["cases"]
+    text = json.dumps(generate(load_encoder(args.encoder), args.source, encoder_sha256, cases),
+                      ensure_ascii=False, indent=2) + "\n"
+    if args.check:
+        with open(args.out) as f:
+            if f.read() != text:
+                sys.exit(f"{args.out} differs from the encoder's output")
+        print(f"{args.out}: {len(cases)} cases match the encoder")
+        return
+    with open(args.out, "w") as f:
+        f.write(text)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
