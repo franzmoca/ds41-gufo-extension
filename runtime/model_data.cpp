@@ -1268,7 +1268,7 @@ static void config_expect_u32(const char* name, uint32_t got,
   if (got == expected)
     return;
   fprintf(stderr, "ds41: expected %s=%u for %s, got %u\n", name, expected,
-          DS41_MODEL_SHAPE_NAME, got);
+          MD41_MODEL_SHAPE_NAME, got);
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
@@ -1277,7 +1277,7 @@ static void config_expect_f32(const char* name, float got, float expected) {
   if (fabsf(got - expected) <= scale * 1.0e-6f || got == expected)
     return;
   fprintf(stderr, "ds41: expected %s=%.9g for %s, got %.9g\n", name,
-          (double)expected, DS41_MODEL_SHAPE_NAME, (double)got);
+          (double)expected, MD41_MODEL_SHAPE_NAME, (double)got);
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
@@ -1285,7 +1285,7 @@ static void config_expect_bool(const char* name, bool got, bool expected) {
   if (got == expected)
     return;
   fprintf(stderr, "ds41: expected %s=%s for %s\n", name,
-          expected ? "true" : "false", DS41_MODEL_SHAPE_NAME);
+          expected ? "true" : "false", MD41_MODEL_SHAPE_NAME);
   throw std::runtime_error("incompatible or invalid DeepSeek V4.1 artifact");
 }
 
@@ -1329,7 +1329,7 @@ static void config_expect_int_array(const md41_model* m, const char* key,
       fprintf(stderr,
               "ds41: %s[%" PRIu64 "]=%" PRIu64 ", expected %" PRIu64
               " for %s\n",
-              key, i, raw, expected, DS41_MODEL_SHAPE_NAME);
+              key, i, raw, expected, MD41_MODEL_SHAPE_NAME);
       throw std::runtime_error(
           "incompatible or invalid DeepSeek V4.1 artifact");
     }
@@ -2086,7 +2086,7 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
           gufo::server::LogLevel::kInfo, "ds41",
           "%s: %u backbone shard(s), %.2f GiB device-eligible weights; Engram %s "
           "(%.2f GiB, %" PRIu64 " B rows, read from disk)",
-          DS41_MODEL_SHAPE_NAME, e->model->n_shards,
+          MD41_MODEL_SHAPE_NAME, e->model->n_shards,
           (double)model_resident_bytes(e->model) / 1073741824.0,
           engram_path.c_str(),
           (double)model_resident_bytes(&e->engram->file) / 1073741824.0,
@@ -2332,7 +2332,7 @@ int md41_engine_think_end_token(const md41_engine* e) {
 
 const char* md41_engine_model_name(const md41_engine* e) {
   (void)e;
-  return DS41_MODEL_SHAPE_NAME;
+  return MD41_MODEL_SHAPE_NAME;
 }
 
 void md41_engine_close(md41_engine* e) {

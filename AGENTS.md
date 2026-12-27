@@ -1,7 +1,7 @@
 # AGENTS.md
 
 This repository is a Gufo source extension: the DeepSeek V4.1 Flash engine
-(provider `deepseek41`), its kernels, tools and documentation.
+(provider `deepseek41-multidrive`), its kernels, tools and documentation.
 [UPSTREAM.md](UPSTREAM.md) describes the source layout. The production target is
 Linux x86-64 AMD Strix Halo (`gfx1151`).
 
@@ -23,12 +23,12 @@ with this repository as an extension directory:
 cd /path/to/gufo
 nix develop -c cmake --preset gpu-test -B build/ds41 \
   -DGUFO_EXTENSIONS='*' -DGUFO_EXTENSION_DIRS=/path/to/ds41-gufo-extension
-nix develop -c cmake --build build/ds41 --target deepseek41flash_tests
-cd build/ds41 && nix develop /path/to/gufo -c ctest -R '^deepseek41flash\.' --output-on-failure
+nix develop -c cmake --build build/ds41 --target deepseek41multidrive_tests
+cd build/ds41 && nix develop /path/to/gufo -c ctest -R '^deepseek41multidrive\.' --output-on-failure
 ```
 
-`deepseek41flash_tests` builds every test binary, so `ctest` never runs a stale
-one. Run the test covering the change (`-R '^deepseek41flash\.expert_store$'`).
+`deepseek41multidrive_tests` builds every test binary, so `ctest` never runs a stale
+one. Run the test covering the change (`-R '^deepseek41multidrive\.expert_store$'`).
 The `cpu` tests need no GPU; the `hip` tests need `gfx1151` but no model.
 
 ## Extension API

@@ -11,21 +11,38 @@ bool ProbeDeepSeek41Gguf(const core::GgufReader& reader) {
          "deepseek41";
 }
 
-bool ProbeDeepSeek41(std::string_view model_root) {
+std::string BackboneInDirectory(std::string_view model_root) {
   try {
-    const std::filesystem::path path(model_root);
+    const std::filesystem::path root(model_root);
     std::error_code ec;
-    if (path.extension() != ".gguf" ||
-        !std::filesystem::is_regular_file(path, ec)) {
-      return false;
+    if (!std::filesystem::is_directory(root, ec))
+      return {};
+    std::string found;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+      const auto& path = entry.path();
+      const std::string name = path.filename().string();
+      // Of a split model only the first shard has the metadata.
+      if (path.extension() != ".gguf" || !entry.is_regular_file(ec) ||
+          (name.find("-of-") != std::string::npos &&
+           name.find("-00001-of-") == std::string::npos))
+        continue;
+      std::string error;
+      const auto reader = core::GgufReader::OpenFile(
+          path.string(), &error, {.allow_unsized_tensors = true});
+      if (reader == nullptr || !ProbeDeepSeek41Gguf(*reader))
+        continue;
+      if (!found.empty())
+        return {};  // two models: the directory does not name one
+      found = path.string();
     }
-    std::string error;
-    const auto reader = core::GgufReader::OpenFile(
-        path.string(), &error, {.allow_unsized_tensors = true});
-    return reader != nullptr && ProbeDeepSeek41Gguf(*reader);
+    return found;
   } catch (...) {
-    return false;
+    return {};
   }
+}
+
+bool ProbeDeepSeek41(std::string_view model_root) {
+  return !BackboneInDirectory(model_root).empty();
 }
 
 }  // namespace gufo::models::deepseek41_multidrive

@@ -10,7 +10,7 @@ namespace gufo::models::deepseek41_multidrive {
 
 /// Identity of the registered V4.1 DSML dialect, which writes each tag name
 /// after a space and names the call block `calls`.
-inline constexpr std::string_view kToolDialectId = "deepseek41";
+inline constexpr std::string_view kToolDialectId = "deepseek41-multidrive";
 
 /// The native call grammar the dialect constrains generation with.
 [[nodiscard]] const sampling::JsonConstraint::ToolSyntax& ToolGrammarSyntax();

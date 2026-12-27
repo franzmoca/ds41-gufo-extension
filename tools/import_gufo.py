@@ -20,8 +20,10 @@ MODEL = "src/models/deepseek41flash"
 STORE = "src/runtime/hip/expert_stream"
 SOURCE_SUFFIXES = {".cpp", ".hpp", ".h", ".hip", ".inc", ".cmake", ".py", ".json"}
 
-# Files with a role only inside the Gufo tree.
+# Files with a role only inside the Gufo tree. The drivers need the GGUF reader
+# Gufo opens for a file, which a model directory does not have.
 SKIP = {
+    "drivers.cpp",
     "extension.json",
     "library.json",
     "LICENSE.deepseek41flash",
@@ -71,6 +73,7 @@ def convert(text: str) -> str:
     for line in text.split("\n"):
         # Includes a file gained twice, and `ds41_` in file names, stay as is.
         if line.startswith("#include"):
+            line = line.replace("generated/deepseek41flash_", "generated/deepseek41multidrive_")
             if line.startswith("#include <gufo/") and line in lines:
                 continue
             lines.append(line)
@@ -80,11 +83,16 @@ def convert(text: str) -> str:
         line = re.sub(r"\bplatform::(Async\w+)", r"\1", line)
         line = re.sub(r"\bds41_(?!\w*(?:\.\w+)*\.(?:h|hpp|hip|cpp|inc)\b)", "md41_", line)
         line = line.replace("deepseek_v41_flash", "deepseek41_multidrive")
+        line = line.replace("DS41_MODEL_SHAPE_NAME", "MD41_MODEL_SHAPE_NAME")
         line = line.replace("deepseek41flash", "deepseek41multidrive")
         line = re.sub(r"\bbridge_kernel\b", "md41_bridge_kernel", line)
         line = re.sub(r"\bmul_mat_vec_q_switch_type\b", "md41_mul_mat_vec_q_switch_type", line)
         lines.append(line)
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    host = "#include <gufo/ext/experimental/expert_stream.hpp>"
+    if re.search(rf"expert_stream::{RESIDENCY}", text) and host not in text:
+        text = text.replace("#include <gufo/", f"{host}\n#include <gufo/", 1)
+    return text
 
 
 def convert_reader(text: str) -> str:

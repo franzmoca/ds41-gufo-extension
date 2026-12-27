@@ -14,14 +14,13 @@ void deepseek41multidrive_register(gufo::ext::Registry& registry) {
 #if !defined(ENGINE_ENABLE_HIP)
   namespace ds41 = gufo::models::deepseek41_multidrive;
   registry.AddTextProvider({
-      .id = "deepseek41",
+      .id = "deepseek41-multidrive",
       .probe = &ds41::ProbeDeepSeek41,
-      .probe_gguf = &ds41::ProbeDeepSeek41Gguf,
+      .probe_gguf = nullptr,
       .create = nullptr,
       .bench_driver = nullptr,
       .prompt_driver = nullptr,
       .chat_driver = nullptr,
-      .sampling_defaults = &ds41::ProbeSamplingDefaults,
   });
 #else
   (void)registry;

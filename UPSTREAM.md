@@ -8,13 +8,29 @@ GSQ-RCO builds.
 
 ## Origin
 
-The package started as a copy of Gufo's `src/models/deepseek_v4_flash`
-engine, which is adapted from DS4 commit
-`84cc882352757baf628a1776badf7cc54d584e28` ([LICENSE.ds4](LICENSE.ds4)). The
-V4 graph, session and kernel layer have since been replaced and removed; the
-GGUF loader (`runtime/model_data.cpp`), the tokenizer (`runtime/tokenizer.cpp`)
-and the resident weight upload (`kernels/rocm/backend.hip.cpp`) still derive
-from it. The V4 engine itself stays unchanged.
+The engine, its kernels and the expert store are copies of Gufo's
+`src/models/deepseek41flash` and `src/runtime/hip/expert_stream`, last imported at
+`696492c49`. Parts of them derive from DS4 commit
+`84cc882352757baf628a1776badf7cc54d584e28` ([LICENSE.ds4](LICENSE.ds4)).
+
+`tools/import_gufo.py` renames what would clash with Gufo's built-in copy in one
+executable: `ds41_` symbols become `md41_`, and the namespaces become
+`gufo::models::deepseek41_multidrive` and `gufo::md41_store`. File names stay.
+
+## Importing a newer Gufo
+
+`gufo-import` is a branch with unmodified imports only. Import there and merge:
+
+```sh
+git switch gufo-import
+python3 tools/import_gufo.py /path/to/gufo   # a checkout at the wanted commit
+git add -A && git commit -m "chore: import Gufo at <commit>"
+git switch - && git merge gufo-import
+```
+
+The changes of this extension are its provider (`provider.cpp`, `probe.cpp`,
+`extension.*`), the stripe store (`store/`), and its use in `runtime/`, `kernels/rocm/`
+and `vision/`.
 
 ## Layout
 

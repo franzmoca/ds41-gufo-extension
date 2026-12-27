@@ -5,6 +5,15 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+Needs a Gufo with the expert cache interface (`gufo::ext::ExpertCache`).
+
+* **Breaking:** the extension is now `deepseek41multidrive` and takes a model
+  directory. Gufo's built-in engine takes the GGUF file.
+* **Breaking:** removed `--adapter`, `--adapter-scale`, `--exact-prefill` and the
+  ISTA, `IQ1` and expert-pruned builds. LoRA adapters load with Gufo's `--lora`.
+* **Several drives:** streamed experts can be split over up to eight drives.
+* The engine is Gufo's DeepSeek V4.1 engine at `696492c49`.
+
 ## 0.7.0 (2026-12-02)
 
 Built on upstream Gufo `f816a9bf`; needs extension API 0.3.43 or later.

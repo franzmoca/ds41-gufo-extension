@@ -1,29 +1,35 @@
 {
   "schema": 1,
-  "name": "deepseek41flash",
-  "version": "0.7.0",
-  "api_version": ">= 0.3.43",
-  "entry": "deepseek41flash_register",
-  "registration_target": "gufo_deepseek41flash",
+  "name": "deepseek41multidrive",
+  "version": "0.8.0",
+  "api_version": ">= 0.3.147",
+  "entry": "deepseek41multidrive_register",
+  "registration_target": "gufo_deepseek41multidrive",
   "depends": [],
   "platforms": [
     "linux"
   ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    }
+  ],
   "providers": [
     {
-      "id": "deepseek41",
+      "id": "deepseek41-multidrive",
       "capability": "text_generation",
       "keys": [
-        "gguf:deepseek41"
+        "gguf:deepseek41-multidrive"
       ],
       "model_ids": [
-        "DeepSeek V4.1 Flash"
+        "deepseek41-multidrive"
       ],
       "speculative": [
         "dspark"
       ],
-      "target": "gufo_deepseek41flash_text",
-      "entry": "deepseek41flash_provider_register",
+      "target": "gufo_deepseek41multidrive_text",
+      "entry": "deepseek41multidrive_provider_register",
       "serving": {
         "draft_options": {
           "dspark": "--dspark-model"
@@ -41,22 +47,9 @@
         "prompt"
       ],
       "providers": [
-        "deepseek41"
+        "deepseek41-multidrive"
       ],
       "help": "DSpark drafter GGUF for --speculative dspark"
-    },
-    {
-      "name": "--exact-prefill",
-      "type": "boolean",
-      "commands": [
-        "serve",
-        "bench",
-        "prompt"
-      ],
-      "providers": [
-        "deepseek41"
-      ],
-      "help": "Run every decoder layer over every prompt token instead of each prompt's last 140"
     },
     {
       "name": "--stream-experts",
@@ -67,9 +60,9 @@
         "prompt"
       ],
       "providers": [
-        "deepseek41"
+        "deepseek41-multidrive"
       ],
-      "help": "Keep dense weights resident and stream routed experts from the SSD through a bounded cache"
+      "help": "Keep dense weights resident and stream routed experts from the SSD through a bounded cache; automatic when the model does not fit memory; false keeps every expert in memory or fails to load"
     },
     {
       "name": "--expert-cache-bytes",
@@ -80,162 +73,178 @@
         "prompt"
       ],
       "providers": [
-        "deepseek41"
+        "deepseek41-multidrive"
       ],
-      "help": "With --stream-experts: streamed expert cache bytes (default: what the sessions leave)"
-    },
-    {
-      "name": "--adapter",
-      "type": "path",
-      "commands": [
-        "serve",
-        "bench",
-        "prompt"
-      ],
-      "providers": [
-        "deepseek41"
-      ],
-      "help": "Direction or LoRA adapter GGUF applied to the outputs that write into the residual streams; weights unchanged"
-    },
-    {
-      "name": "--adapter-scale",
-      "type": "number",
-      "commands": [
-        "serve",
-        "bench",
-        "prompt"
-      ],
-      "providers": [
-        "deepseek41"
-      ],
-      "help": "With --adapter: factor on the adapter's own scale (default: 1)"
+      "help": "Streamed expert cache bytes; implies --stream-experts (default: what the sessions leave)"
     }
   ],
   "targets": {
-    "gufo_deepseek41flash": {
+    "gufo_deepseek41multidrive": {
       "requires": []
     },
-    "gufo_deepseek41flash_hip": {
+    "gufo_deepseek41multidrive_hip": {
       "requires": [
         "hip"
       ]
     },
-    "gufo_deepseek41flash_text": {
+    "gufo_deepseek41multidrive_text": {
       "requires": [
         "hip"
       ]
     },
-    "deepseek41flash_chat_template_test": {
+    "deepseek41multidrive_chat_template_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "deepseek41flash_text_contract_test": {
+    "deepseek41multidrive_text_contract_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "deepseek41flash_direction_adapter_test": {
+    "deepseek41multidrive_tp_plan_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "deepseek41flash_lora_adapter_test": {
+    "deepseek41multidrive_tp_dspark_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "deepseek41flash_vision_prompt_test": {
+    "deepseek41multidrive_vision_prompt_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_gguf_loader_test": {
+    "deepseek41multidrive_gguf_loader_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     },
-    "deepseek41flash_tokenizer_test": {
+    "deepseek41multidrive_weights_layout_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     },
-    "deepseek41flash_checkpoint_size_test": {
+    "deepseek41multidrive_tokenizer_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     },
-    "deepseek41flash_attention_test": {
+    "deepseek41multidrive_checkpoint_size_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_candidate_mask_test": {
+    "deepseek41multidrive_attention_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_draft_sampling_test": {
+    "deepseek41multidrive_candidate_mask_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_expert_store_test": {
+    "deepseek41multidrive_draft_sampling_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_hc_state_pass_test": {
+    "deepseek41multidrive_expert_store_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     },
-    "deepseek41flash_mmq_typed_test": {
+    "deepseek41multidrive_hc_state_pass_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_steer_test": {
+    "deepseek41multidrive_head_screen_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_load_probe": {
+    "deepseek41multidrive_mmq_typed_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_mmq_bench": {
+    "deepseek41multidrive_text_lora_test": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
-    "deepseek41flash_gemv_bench": {
+    "deepseek41multidrive_load_probe": {
       "requires": [
-        "testing"
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     },
-    "deepseek41flash_vision_probe": {
+    "deepseek41multidrive_f16_bench": {
       "requires": [
-        "testing"
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "deepseek41multidrive_gemv_bench": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "deepseek41multidrive_vision_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "deepseek41multidrive_expert_stream_test": {
+      "requires": [
+        "testing",
+        "hip",
+        "linux"
       ],
       "role": "test"
     }

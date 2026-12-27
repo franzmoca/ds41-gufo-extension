@@ -23,7 +23,7 @@ namespace ds41 = gufo::models::deepseek41_multidrive;
 
 int main() {
   const auto dialect = ds41::ToolDialect();
-  CHECK(dialect.id == "deepseek41");
+  CHECK(dialect.id == "deepseek41-multidrive");
   CHECK(dialect.syntax.has_value());
   const auto& syntax = *dialect.syntax;
   CHECK(syntax.open == ds41::DeepSeekToolSyntax::kCallsOpen);
@@ -39,7 +39,7 @@ int main() {
   CHECK(syntax.open.find("tool_calls") == std::string::npos);
 
   gufo::ext::RegisterToolDialect(dialect);
-  CHECK(gufo::ext::FindToolDialect("deepseek41") != nullptr);
+  CHECK(gufo::ext::FindToolDialect("deepseek41-multidrive") != nullptr);
 
   // What the grammar admits, the parser reads back.
   const auto schema = gufo::json::parse(

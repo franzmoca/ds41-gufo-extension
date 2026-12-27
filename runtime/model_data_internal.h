@@ -67,7 +67,7 @@ inline constexpr uint32_t DS41_ENGRAM_COLS =
 inline constexpr uint32_t DS41_ENGRAM_COMPRESSED_VOCAB = 99092;
 inline constexpr uint32_t DS41_ENGRAM_PAD_TOKEN = 2;
 
-inline constexpr char DS41_MODEL_SHAPE_NAME[] = "DeepSeek V4.1 Flash";
+inline constexpr char MD41_MODEL_SHAPE_NAME[] = "DeepSeek V4.1 Flash";
 inline constexpr float DS41_RMS_EPS = 1.0e-20F;
 inline constexpr float DS41_HC_EPS = 1.0e-6F;
 inline constexpr float DS41_EXPERT_WEIGHT_SCALE = 1.5F;

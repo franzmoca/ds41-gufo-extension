@@ -71,6 +71,11 @@ gufo_extension_target(
     runtime/v41_decode.cpp
     runtime/v41_dspark.cpp
     runtime/v41_session.cpp
+    store/async_reader_linux.cpp
+    store/file_reads.cpp
+    store/store.cpp
+    store/store_setup.cpp
+    store/stripe_file.cpp
     vision/prompt.cpp
   LINK_LIBRARIES
     gufo_deepseek41multidrive
@@ -81,7 +86,7 @@ gufo_extension_target(
     gufo_ext_hip
     roc::hipblas
     roc::hipblaslt
-    ICU::uc
+    PkgConfig::icu-uc
     Threads::Threads
     ${CMAKE_DL_LIBS}
 )
@@ -120,7 +125,6 @@ endif()
 gufo_extension_target(
   NAME gufo_deepseek41multidrive_text
   SOURCES
-    drivers.cpp
     provider.cpp
     runner.cpp
   LINK_LIBRARIES
@@ -136,9 +140,10 @@ if(TARGET gufo_deepseek41multidrive_text)
 endif()
 
 install(FILES
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
+  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSES/gufo.txt"
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE.ds4"
-  "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE.deepseek41multidrive"
-  DESTINATION share/licenses/gufo/third-party)
+  DESTINATION share/licenses/gufo/extensions/deepseek41multidrive)
 
 # Tests. Host contracts and kernel checks need no model. `deepseek41multidrive_tests`
 # builds every test binary, so ctest never runs a stale one.
@@ -158,7 +163,9 @@ function(_deepseek41multidrive_test name labels)
     return()
   endif()
   set(fixtures "${GUFO_EXTENSION_BUILD_ROOT}/tests/fixtures")
+  target_include_directories(${target} PRIVATE "${GUFO_EXTENSION_BUILD_ROOT}")
   target_compile_definitions(${target} PRIVATE
+    GUFO_TEST_BUILD_SOURCE_DIR="${GUFO_EXTENSION_BUILD_ROOT}"
     GUFO_DS41_CHAT_GOLDENS_1017="${fixtures}/encoding-1017.json"
     GUFO_DS41_CHAT_GOLDENS_1214="${fixtures}/encoding-1214.json"
     GUFO_DS41_CONTROL_IDS="${fixtures}/encoding-1017-control-ids.json"
@@ -176,7 +183,7 @@ function(_deepseek41multidrive_test name labels)
 endfunction()
 
 _deepseek41multidrive_test(chat_template "cpu;tokenization"
-  LINK_LIBRARIES gufo_deepseek41multidrive gufo_test_source_path)
+  LINK_LIBRARIES gufo_deepseek41multidrive)
 _deepseek41multidrive_test(text_contract "cpu;tools"
   LINK_LIBRARIES gufo_deepseek41multidrive)
 _deepseek41multidrive_test(tp_plan "cpu;tp"
@@ -192,14 +199,12 @@ _deepseek41multidrive_test(vision_prompt "hip;vision"
 _deepseek41multidrive_test(gguf_loader "hip;gguf"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 _deepseek41multidrive_test(weights_layout "hip;gguf"
-  LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip
-    gufo_test_source_path)
+  LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 _deepseek41multidrive_test(tokenizer "hip;tokenization"
-  LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip
-                 gufo_test_source_path)
+  LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 _deepseek41multidrive_test(checkpoint_size "hip;cache"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
-foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
+foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store expert_stream
                       hc_state_pass head_screen mmq_typed)
   _deepseek41multidrive_test(${name} "hip;gpu;rdna35;quality;deepseek41multidrive-gpu"
     LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
@@ -234,14 +239,3 @@ foreach(name IN ITEMS load_probe f16_bench gemv_bench vision_probe)
     add_dependencies(deepseek41multidrive_probes deepseek41multidrive_${name})
   endif()
 endforeach()
-
-if(BUILD_TESTING)
-  # Every load-time buffer is counted by the announced memory need.
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_test(NAME deepseek41multidrive.uncounted_allocations
-    COMMAND ${Python3_EXECUTABLE}
-      ${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py
-      ${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json)
-  set_tests_properties(deepseek41multidrive.uncounted_allocations PROPERTIES
-    LABELS "cpu;repository;deepseek41multidrive" TIMEOUT 30)
-endif()

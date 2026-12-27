@@ -1,11 +1,23 @@
 # DeepSeek V4.1 Flash for Gufo
 
-> [!NOTE]
-> **DeepSeek V4.1 Flash is now supported in upstream Gufo**
-> ([gufo-org/gufo#1640](https://github.com/gufo-org/gufo/pull/1640)). Most users should
-> run Gufo directly. I'm keeping this extension for experiments, but it may be updated
-> less often. Use it only if you need something upstream doesn't support yet, such as
-> [adapters](#adapters) or other quants.
+> [!IMPORTANT]
+> **Pass the model's directory, not its `.gguf` file.** Gufo has its own DeepSeek V4.1
+> engine, and it takes every `deepseek41` GGUF file. This extension takes a directory
+> that holds one DeepSeek V4.1 model:
+>
+> ```sh
+> gufo serve llm --model /models/UD-Q4_K_XL/ --stream-experts ...   # this extension
+> gufo serve llm --model /models/UD-Q4_K_XL/...-00001-of-00009.gguf # Gufo's built-in engine
+> ```
+>
+> The built-in engine ignores stripe files, so passing the file works but reads from one
+> drive. The startup log names each stripe when this extension runs.
+
+This version is Gufo's DeepSeek V4.1 engine with its own expert store, which reads the
+streamed experts from [up to eight drives at once](#several-drives). It no longer has
+`--adapter`, `--exact-prefill`, or the kernels for the ISTA, `IQ1` and expert-pruned
+builds; [v0.7.0](https://github.com/franzmoca/ds41-gufo-extension/tree/v0.7.0) does.
+Sections below that describe those apply to v0.7.0.
 
 Run **DeepSeek-V4.1-Flash-1017**, a 763B-parameter mixture-of-experts model with a
 native 1M-token context, on a single AMD Strix Halo with 128 GB of unified memory.
@@ -266,6 +278,23 @@ The tails file is 61.6 GiB for `IQ2_XXS`, 61.5 GiB for `UD-IQ1_M` and 73.0 GiB f
 At load the engine checks the file against the model; on any mismatch it logs why
 and reads only the GGUF. The
 [streaming design](docs/models/deepseek-v4.1-flash/STREAMING.md) has the details.
+
+## Several drives
+
+A stripe set splits every expert over up to eight drives, the most used experts first.
+Pack it once, with weights proportional to each drive's direct read speed:
+
+```sh
+nix develop github:gufo-org/gufo -c python3 -u tools/ds41/pack_expert_tails.py \
+  --model /models/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf \
+  --stripe-out /mnt/nvme0/ds41.expert-stripe.0 \
+  --stripe-out /mnt/nvme1/ds41.expert-stripe.1 \
+  --weights 55,45 --rank-inc runtime/expert_rank.inc --verify 200
+```
+
+Link each stripe beside the first shard as `<first shard>.expert-stripe.0`, `.1` and so
+on. The server finds them at startup; without stripes it uses `.expert-heads` and
+`.expert-tails`, or the GGUF alone.
 
 ## Adapters
 

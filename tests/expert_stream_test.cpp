@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/platform/mapped_file.hpp>
 #include <gufo/ext/platform/os_info.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
