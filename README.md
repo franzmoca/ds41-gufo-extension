@@ -59,7 +59,7 @@ speed (see [Choosing the split](#choosing-the-split)):
 
 ```sh
 M=/models/UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf
-nix develop github:gufo-org/gufo -c python3 -u tools/ds41/pack_expert_tails.py \
+nix run .#pack-stripes -- \
   --model "$M" \
   --stripe-out /mnt/nvme0/ds41.expert-stripe.0 \
   --stripe-out /mnt/nvme1/ds41.expert-stripe.1 \
@@ -67,6 +67,9 @@ nix develop github:gufo-org/gufo -c python3 -u tools/ds41/pack_expert_tails.py \
   --stripe-out /mnt/usb4b/ds41.expert-stripe.3 \
   --weights 39,31,15,15 --rank-inc runtime/expert_rank.inc --verify 200
 ```
+
+This runs [`tools/ds41/pack_expert_tails.py`](tools/ds41/pack_expert_tails.py) from this
+repository. Without Nix, run the script with Python 3 and NumPy.
 
 **4. Link the stripes beside the first shard**, numbered from 0 in packing order:
 
