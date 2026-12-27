@@ -6,7 +6,7 @@
 //   md41_vision_probe --image IMAGE --mmproj MMPROJ --output SPAN.f32
 //                     [--repeat N]
 //     also encodes the image on the GPU and writes the span's FP32 rows
-//     (tools/models/deepseek41multidrive/vision_reference.py --compare reads them).
+//     (tools/ds41/vision_reference.py --compare reads them).
 #include <hip/hip_runtime.h>
 
 #include <chrono>

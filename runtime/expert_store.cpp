@@ -76,7 +76,7 @@ std::vector<Ranked> default_ranking(const md41_expert_store& store,
 }
 
 /* A DS41_EXPERT_HISTOGRAM_V1 text file
- * (tools/models/deepseek41multidrive/expert_histogram.py), most counted first; false
+ * (tools/ds41/expert_histogram.py), most counted first; false
  * when it is malformed. */
 bool histogram_ranking(const md41_expert_store& store, const char* path,
                        std::vector<Ranked>* out) {
@@ -202,7 +202,7 @@ bool md41_expert_store_attach_tails(md41_expert_store* store,
     return true;
   fprintf(stderr,
           "ds41: expert tails files are built by "
-          "tools/models/deepseek41multidrive/pack_expert_tails.py\n");
+          "tools/ds41/pack_expert_tails.py\n");
   return false;
 }
 
@@ -218,7 +218,7 @@ bool md41_expert_store_attach_heads(md41_expert_store* store,
     return true;
   fprintf(stderr,
           "ds41: expert heads files are built by "
-          "tools/models/deepseek41multidrive/pack_expert_tails.py --heads-out\n");
+          "tools/ds41/pack_expert_tails.py --heads-out\n");
   return false;
 }
 
@@ -230,7 +230,7 @@ bool md41_expert_store_attach_stripe(md41_expert_store* store,
     return true;
   fprintf(stderr,
           "ds41: expert stripe files are built by "
-          "tools/models/deepseek41multidrive/pack_expert_tails.py --stripe\n");
+          "tools/ds41/pack_expert_tails.py --stripe\n");
   return false;
 }
 

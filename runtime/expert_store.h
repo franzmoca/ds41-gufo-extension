@@ -43,7 +43,7 @@ uint64_t md41_expert_store_stage_bytes(const md41_model* model,
                                        const md41_weights* weights);
 
 /* Splits every expert read between the model's GGUF and a tails file built by
- * tools/models/deepseek41multidrive/pack_expert_tails.py, normally on a second
+ * tools/ds41/pack_expert_tails.py, normally on a second
  * drive, so both read at once. Call before the cache is filled. The file must
  * match this model's expert tensors byte for byte; false (with a message)
  * leaves reads unchanged. */

@@ -1,7 +1,7 @@
 #pragma once
 
 /* Packed expert files for the expert store (store.cpp): the GUFOETL1 header
- * that tools/models/deepseek41multidrive/pack_expert_tails.py writes for tails,
+ * that tools/ds41/pack_expert_tails.py writes for tails,
  * heads and N-drive stripes, read and checked against the model's experts. */
 
 #include <array>
