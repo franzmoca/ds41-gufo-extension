@@ -170,6 +170,20 @@ md41_expert_store* md41_expert_store_create(const md41_model* model,
   if (const char* path = std::getenv("DS41_EXPERT_TRACE"); path && *path)
     policy.trace_path = path;
   policy.log_tag = "ds41";
+  /* Reclaim ~1.4 GiB of staging (from ~2.87 GiB at 17.9 MiB/expert) back into
+   * the expert cache; large prompts already spill into direct/borrowed slots.
+   */
+  uint64_t max_expert_bytes = 0;
+  for (const auto& pieces : layout.layers) {
+    uint64_t sum = 0;
+    for (const auto& p : pieces)
+      sum += p.bytes;
+    max_expert_bytes = std::max(max_expert_bytes, sum);
+  }
+  if (max_expert_bytes >= (16ull << 20)) {
+    policy.demand_stage_rows = 32;
+    policy.prefetch_stage_rows = 48;
+  }
   owner->store = gufo::md41_store::Store::Create(layout, policy);
   if (!owner->store)
     return nullptr;
@@ -194,6 +208,30 @@ bool md41_expert_store_attach_tails(md41_expert_store* store,
 
 bool md41_expert_store_decode_prefetch(const md41_expert_store* store) {
   return store && store->store->DecodePrefetchTasks() > 0;
+}
+
+bool md41_expert_store_attach_heads(md41_expert_store* store,
+                                    const char* path) {
+  if (!store || !path)
+    return false;
+  if (store->store->AttachHeads(path))
+    return true;
+  fprintf(stderr,
+          "ds41: expert heads files are built by "
+          "tools/models/deepseek41multidrive/pack_expert_tails.py --heads-out\n");
+  return false;
+}
+
+bool md41_expert_store_attach_stripe(md41_expert_store* store,
+                                     const char* path) {
+  if (!store || !path)
+    return false;
+  if (store->store->AttachStripe(path))
+    return true;
+  fprintf(stderr,
+          "ds41: expert stripe files are built by "
+          "tools/models/deepseek41multidrive/pack_expert_tails.py --stripe\n");
+  return false;
 }
 
 gufo::md41_store::Store* md41_expert_store_handle(md41_expert_store* store) {

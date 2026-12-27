@@ -1,8 +1,7 @@
-#pragma once
-
-/* The expert store's read pool (store.cpp): workers that read expert bytes
- * from the model files into pinned buffers and upload them, for demand
- * phases and background prefetch jobs. */
+/* The expert store's reader threads: demand read phases, and the prefetch
+ * jobs that run between and beside them. Internal to store.cpp. */
+#ifndef GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_
+#define GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_
 
 #include <hip/hip_runtime_api.h>
 
@@ -11,22 +10,50 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include <gufo/ext/platform/mapped_file.hpp>
+#include "store/async_reader.hpp"
+#include <gufo/ext/platform/fs.hpp>
 #include "store/file_reads.hpp"
 #include "store/store.hpp"
 #include <gufo/ext/experimental/state_memory.hpp>
 
 namespace gufo::md41_store {
+
+/* Read tasks are at most 1 MiB, cut at kDirectAlign file offsets: a missed
+ * expert's piece spreads over the workers instead of one worker's
+ * single-stream read (3 MB through dm-crypt: 4.2 ms as one read, 2.0 ms as
+ * three). Each worker also waits on its upload, so 32 workers keep the
+ * drive's queue full: a 4.5K-token prefill ran 4% faster than with 16, 48
+ * were slower, and 2 MiB tasks slowed decode's misses. */
+constexpr uint64_t kReadBytes = 1ull << 20;
+/* A demand phase of at most kBurstBytes (seven 18 MiB experts) reads in
+ * kBurstReadBytes tasks instead. As a burst's last commands finish the
+ * drive has less and less queued, and with 1 MiB tasks that tail was a
+ * quarter of one expert's read: 7.05 ms against 6.55 ms (the drive alone
+ * needs 5.0-5.3 ms for 18 MiB at 3.4 GiB/s). 512 KiB is what one drive
+ * command carries here, so a phase issues no more commands than with 1 MiB
+ * tasks, which the kernel splits in two. Smaller tasks are faster still
+ * (128 KiB: 5.8 ms) but multiply the commands, and the drive throttles
+ * sooner the more commands it serves: 128 KiB tasks throttled a second
+ * consecutive run's replies to a third of their read speed. The gain fades
+ * with size (two experts 12.3 -> 11.7 ms, four none), so larger phases, the
+ * seed and prefetch keep 1 MiB and its fewer uploads. */
+constexpr uint64_t kBurstReadBytes = 512ull << 10;
+constexpr uint64_t kBurstBytes = 128ull << 20;
+constexpr uint32_t kReadWorkers = 32;
+constexpr uint32_t kMaxDrives = 8;
+static_assert(kMaxDrives <= kReadWorkers);
 
 constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
 
@@ -51,14 +78,13 @@ constexpr uint64_t window_next(uint64_t window, uint32_t layer) {
 /* Matches no job: jobs target layers below kNoLayer. */
 constexpr uint64_t kNoWindow = ~0ull;
 
-inline constexpr uint32_t kReadWorkers = 32;
-
 struct ReadTask {
   platform::PlatformFile file;
   platform::PlatformFile direct;
   uint64_t offset;
   uint64_t bytes;
   uint8_t* destination;
+  uint8_t drive = 0;
   /* Prefetch bookkeeping of the owning job; null for demand reads. */
   std::atomic<uint64_t>* job_bytes = nullptr;
   std::atomic<bool>* job_failed = nullptr;
@@ -93,12 +119,35 @@ struct PrefetchJob {
    * wherever their reads are, and the others' queued tasks never run. The
    * pool's mutex guards the fields below. */
   bool coordinated = false;
+  bool into_slots = false;  // row_of indexes reserved slots in this half
   uint32_t limit = 0;
   std::vector<uint32_t> expert_of;  // expert per task
   std::vector<uint8_t> landed;      // per task
   std::vector<uint8_t> needed;      // per expert, once settled
   bool settled = false;
 };
+
+/* The bytes of the next task of a span at `offset` with `left` bytes to
+ * go: at most `unit`, ending on a kDirectAlign file offset unless it
+ * ends the span, so neighbouring direct reads share no block. */
+inline uint64_t task_bytes(uint64_t offset, uint64_t left, uint64_t unit) {
+  const uint64_t cut = (offset + unit) / kDirectAlign * kDirectAlign;
+  return std::min(left, cut - offset);
+}
+
+/* Reads of `bytes` from `offset` of a file into dst, split by task_bytes:
+ * a worker reads a task whole into its pinned buffer. */
+inline void append_reads(platform::PlatformFile file,
+                         platform::PlatformFile direct, uint64_t offset,
+                         uint64_t bytes, uint8_t* dst,
+                         std::vector<ReadTask>& tasks, uint64_t unit,
+                         uint8_t drive = 0) {
+  for (uint64_t done = 0; done < bytes;) {
+    const uint64_t n = task_bytes(offset + done, bytes - done, unit);
+    tasks.push_back({file, direct, offset + done, n, dst + done, drive});
+    done += n;
+  }
+}
 
 /* The queue is sorted before dispatch. Workers read independent ranges into
  * their own pinned buffers and upload on their own streams, so the copies
@@ -128,6 +177,8 @@ public:
       Stop();
       throw;
     }
+    drive_weight_.fill(1.0f);
+    drive_seq_slots_.fill(kSeqSlots);
   }
   ~ReadPool() {
     Stop();
@@ -206,7 +257,7 @@ public:
 
   bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
                 bool (*overlap)(void*, const Overlap*), void* overlap_context,
-                const Overlap& info) {
+                const Overlap& info, bool sequential = false) {
     /* A phase runs once per layer of every pass and decode step, so it wakes
      * only as many workers as it has tasks: waking all 32 for a few reads
      * queued them on the mutex ahead of the thread that launches the model's
@@ -214,17 +265,117 @@ public:
      * prompt 5% against 16 workers (now level). It ends once its tasks
      * finished and no prefetch task is in flight: a worker busy with one
      * joins the phase when that task ends. */
+    if (sequential && !tasks.empty()) {
+      bool use_seq = false;
+      uint32_t n_drives = 1;
+      std::array<uint32_t, kMaxDrives> seq_slots{};
+      {
+        std::lock_guard lock(mutex_);
+        n_drives = n_drives_;
+        seq_slots = drive_seq_slots_;
+        bool readers_ready = n_drives > 0;
+        for (uint32_t d = 0; d < n_drives && readers_ready; ++d)
+          readers_ready = seq_readers_[d] != nullptr && !seq_arena_[d].empty();
+        if (readers_ready && pf_inflight_ == 0 && adopted_inflight_ == 0 &&
+            coordinated_inflight_ == 0 && !pf_run_) {
+          use_seq = std::all_of(
+              tasks.begin(), tasks.end(),
+              [](const ReadTask& t) { return platform::FileValid(t.direct); });
+          if (use_seq) {
+            demand_ = &tasks;
+            demand_next_ = tasks.size();
+            demand_done_ = 0;
+            phase_failed_.store(false);
+          }
+        }
+      }
+      if (use_seq) {
+        std::array<std::vector<const ReadTask*>, kMaxDrives> by_drive;
+        for (const ReadTask& t : tasks) {
+          const uint32_t d = t.drive < n_drives ? t.drive : 0;
+          by_drive[d].push_back(&t);
+        }
+        const auto by_lba = [](const ReadTask* a, const ReadTask* b) {
+          return a->direct != b->direct
+                     ? std::less<platform::PlatformFile>()(a->direct, b->direct)
+                     : a->offset < b->offset;
+        };
+        for (uint32_t d = 0; d < n_drives; ++d)
+          if (!std::is_sorted(by_drive[d].begin(), by_drive[d].end(), by_lba))
+            std::sort(by_drive[d].begin(), by_drive[d].end(), by_lba);
+        std::atomic<bool> seq_ok{true};
+        std::array<std::thread, kMaxDrives> drive_threads;
+        for (uint32_t d = 0; d < n_drives; ++d) {
+          if (!by_drive[d].empty())
+            drive_threads[d] = std::thread([&, d] {
+              if (!RunSequentialDrive(d, by_drive[d], d, seq_slots[d]))
+                seq_ok.store(false);
+            });
+        }
+        const bool overlap_ok = !overlap || overlap(overlap_context, &info);
+        const auto wait_start = std::chrono::steady_clock::now();
+        for (uint32_t d = 0; d < n_drives; ++d)
+          if (drive_threads[d].joinable())
+            drive_threads[d].join();
+        last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count();
+        bool should_wake = false;
+        {
+          std::lock_guard lock(mutex_);
+          demand_ = nullptr;
+          demand_next_ = 0;
+          demand_done_ = 0;
+          std::shared_ptr<PrefetchJob> resume;
+          if (pending_ && pending_->window == next)
+            resume = std::move(pending_);
+          else if (parked_ && parked_->window == next)
+            resume = std::move(parked_);
+          pending_.reset();
+          parked_.reset();
+          if (resume) {
+            pf_ = std::move(resume);
+            pf_next_ = pf_->taken;
+            pf_run_ = true;
+            ++wake_;
+          }
+          should_wake = resume != nullptr ||
+                        (pf_run_ && pf_ && pf_next_ < pf_->tasks.size());
+        }
+        if (should_wake)
+          start_.notify_all();
+        return overlap_ok && seq_ok.load();
+      }
+    }
     {
       std::lock_guard lock(mutex_);
       demand_ = &tasks;
       demand_next_ = 0;
       demand_done_ = 0;
+      demand_inflight_ = {};
+      demand_multi_ = false;
+      if (n_drives_ > 1 && tasks.size() > 1) {
+        for (uint32_t d = 0; d < n_drives_; ++d)
+          demand_queue_[d].clear();
+        for (size_t i = 0; i < tasks.size(); ++i) {
+          const uint32_t d = tasks[i].drive < n_drives_ ? tasks[i].drive : 0;
+          demand_queue_[d].push_back(i);
+        }
+        uint32_t active = 0;
+        for (uint32_t d = 0; d < n_drives_; ++d)
+          active += !demand_queue_[d].empty() ? 1u : 0u;
+        if (active > 1) {
+          demand_head_ = {};
+          demand_multi_ = true;
+        }
+      }
       phase_failed_.store(false);
       ++wake_;
     }
     for (size_t i = 0, n = std::min(tasks.size(), threads_.size()); i < n; ++i)
       start_.notify_one();
     const bool overlap_ok = !overlap || overlap(overlap_context, &info);
+    bool should_wake = false;
     {
       const auto wait_start = std::chrono::steady_clock::now();
       std::unique_lock lock(mutex_);
@@ -233,6 +384,7 @@ public:
                           std::chrono::steady_clock::now() - wait_start)
                           .count();
       demand_ = nullptr;
+      demand_multi_ = false;
       /* After the phase: a job submitted mid-phase runs next; otherwise the
        * parked next-window job resumes. Both target `next`; anything else
        * was overtaken by events and is not queued in the first place. */
@@ -249,11 +401,14 @@ public:
         pf_run_ = true;
         ++wake_;
       }
+      should_wake =
+          resume != nullptr || (pf_run_ && pf_ && pf_next_ < pf_->tasks.size());
     }
     /* Also wakes the workers the phase left asleep, whose older wake count
      * lets them join the resumed job: without them a cold 1500-token prompt
      * prefetched less and ran 12% slower. */
-    start_.notify_all();
+    if (should_wake)
+      start_.notify_all();
     return overlap_ok && !phase_failed_.load();
   }
 
@@ -282,8 +437,9 @@ public:
     // Queued prompt-scale work for this window owns the half.
     if (job->coordinated && (pending_ || parked_))
       return false;
-    if (pf_run_ && pf_->coordinated)
+    if (pf_run_ && pf_->coordinated) {
       Settle(nullptr);
+    }
     // Dropped reads, the settled job's too, may still write the half's rows.
     if (abandoned_[window_half(job->window)])
       return false;
@@ -293,6 +449,7 @@ public:
       pf_next_ = 0;
       pf_run_ = true;
       ++wake_;
+      lock.unlock();
       for (size_t i = 0; i < wake; ++i)
         start_.notify_one();
       return true;
@@ -353,6 +510,60 @@ public:
   /* Bytes of jobs displaced before any phase consumed them; the store folds
    * them into its statistics from its own thread. */
   uint64_t TakeOrphaned() { return orphaned_.exchange(0); }
+
+  /* Per-drive read accounting: busy_ns is the time with at least one of the
+   * drive's reads in flight, depth_ns the integral of reads in flight over
+   * time. */
+  struct DriveStats {
+    uint64_t bytes = 0, reads = 0, busy_ns = 0, depth_ns = 0;
+  };
+  struct DriveConfig {
+    float weight = 1.0f;
+    uint32_t seq_slots = kSeqSlots;
+  };
+  void ConfigureDrives(const std::vector<DriveConfig>& drives,
+                       bool enable_seq = false) {
+    const uint32_t count = std::clamp<uint32_t>(
+        static_cast<uint32_t>(drives.size()), 1u, kMaxDrives);
+    {
+      std::lock_guard lock(mutex_);
+      n_drives_ = count;
+      for (uint32_t d = 0; d < count; ++d) {
+        drive_weight_[d] = drives[d].weight > 0.0f ? drives[d].weight : 1.0f;
+        drive_seq_slots_[d] =
+            std::clamp<uint32_t>(drives[d].seq_slots, 4u, kSeqSlots);
+        if (enable_seq) {
+          const uint32_t qd = std::max<uint32_t>(64u, drive_seq_slots_[d] * 2);
+          if (!seq_readers_[d])
+            seq_readers_[d] = AsyncReader::Create(qd);
+          if (seq_readers_[d]) {
+            const size_t arena_bytes =
+                size_t{drive_seq_slots_[d]} * (kReadBytes + 2 * kDirectAlign) +
+                kDirectAlign;
+            if (seq_arena_[d].size() != arena_bytes)
+              seq_arena_[d].resize(arena_bytes);
+          }
+        }
+      }
+      for (uint32_t d = count; d < kMaxDrives; ++d) {
+        seq_readers_[d].reset();
+        seq_arena_[d].clear();
+        seq_arena_[d].shrink_to_fit();
+      }
+    }
+    std::lock_guard lock(drive_mutex_);
+    stats_n_drives_ = count;
+  }
+  std::vector<DriveStats> TakeDriveStats() {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    std::vector<DriveStats> out(stats_n_drives_);
+    for (uint32_t d = 0; d < stats_n_drives_; ++d) {
+      out[d] = drive_stats_[d];
+      drive_stats_[d] = {};
+    }
+    return out;
+  }
 
   /* Idle for the caller's fast path: no phase is running and no prefetch
    * task is queued or in flight. A job whose tasks all completed still
@@ -429,11 +640,262 @@ private:
         thread.join();
   }
 
+  /* Single-submitter io_uring sweep for one drive: submits 4 KiB-aligned direct
+   * reads in strict ascending LBA order at up to `buf_count` in flight so NVMe
+   * sequential prefetchers stay engaged, staging into a dedicated plain host
+   * arena (io_uring O_DIRECT into hipHostMalloc buffers can return stale bytes
+   * on ROCm/gfx1151). Completed reads are handed off to a dedicated copy thread
+   * that batches hipMemcpyAsync + hipEventSynchronize onto `streams_[buf_base]`
+   * so the io_uring submitter never stalls on HIP uploads. Bridges only tiny
+   * gaps (<= 1 MiB, such as the ~300 KiB bulk overlap band in packed v2 heads)
+   * with discard reads so the NVMe prefetcher stays engaged without scanning
+   * across ~9-10 MiB cached experts. */
+  bool RunSequentialDrive(int drive, const std::vector<const ReadTask*>& list,
+                          uint32_t buf_base, uint32_t buf_count) {
+    AsyncReader* reader = seq_readers_[drive].get();
+    const size_t slot_stride = kReadBytes + 2 * kDirectAlign;
+    const size_t need_arena = size_t{buf_count} * slot_stride + kDirectAlign;
+    if (!reader || buf_count == 0 || seq_arena_[drive].size() < need_arena)
+      return false;
+    constexpr uint64_t kMaxBridgeBytes = 1ull << 20;
+    struct SlotState {
+      const ReadTask* task = nullptr;
+      uint8_t* aligned_buf = nullptr;
+      uint64_t skip = 0;
+      uint64_t need = 0;
+      uint64_t req_len = 0;
+      bool discard = false;
+    };
+    std::vector<SlotState> slots(buf_count);
+    std::vector<uint32_t> free_slots;
+    free_slots.reserve(buf_count);
+    const uintptr_t arena_base =
+        (reinterpret_cast<uintptr_t>(seq_arena_[drive].data()) + kDirectAlign -
+         1) /
+        kDirectAlign * kDirectAlign;
+    for (uint32_t s = 0; s < buf_count; ++s) {
+      slots[s].aligned_buf =
+          reinterpret_cast<uint8_t*>(arena_base + size_t{s} * slot_stride);
+      free_slots.push_back(s);
+    }
+
+    std::atomic<bool> ok{true};
+    std::mutex q_mutex;
+    std::condition_variable cv_copy, cv_io;
+    std::vector<uint32_t> copy_queue, returned_slots;
+    copy_queue.reserve(buf_count);
+    returned_slots.reserve(buf_count);
+    bool copy_stop = false;
+
+    std::thread copy_thread([&] {
+      if (hipSetDevice(device_) != hipSuccess) {
+        ok.store(false, std::memory_order_release);
+        cv_io.notify_one();
+        return;
+      }
+      hipStream_t stream = streams_[buf_base];
+      hipEvent_t event = events_[buf_base];
+      std::vector<uint32_t> local_copy;
+      local_copy.reserve(buf_count);
+      for (;;) {
+        local_copy.clear();
+        {
+          std::unique_lock lock(q_mutex);
+          cv_copy.wait(lock, [&] { return !copy_queue.empty() || copy_stop; });
+          if (copy_queue.empty())
+            break;
+          local_copy.swap(copy_queue);
+        }
+        if (ok.load(std::memory_order_acquire)) {
+          const mem::DeviceWorkScope device_work;
+          bool batch_ok = true;
+          bool any_copy = false;
+          for (uint32_t s : local_copy) {
+            const SlotState& st = slots[s];
+            if (!st.discard && st.task && st.task->destination) {
+              if (hipMemcpyAsync(st.task->destination, st.aligned_buf + st.skip,
+                                 st.task->bytes, hipMemcpyHostToDevice,
+                                 stream) != hipSuccess) {
+                batch_ok = false;
+                break;
+              }
+              any_copy = true;
+            }
+          }
+          if (batch_ok && any_copy &&
+              (hipEventRecord(event, stream) != hipSuccess ||
+               hipEventSynchronize(event) != hipSuccess))
+            batch_ok = false;
+          if (!batch_ok) {
+            ok.store(false, std::memory_order_release);
+          } else {
+            for (uint32_t s : local_copy) {
+              const SlotState& st = slots[s];
+              if (!st.discard && st.task && st.task->destination &&
+                  st.task->job_bytes)
+                st.task->job_bytes->fetch_add(st.task->bytes);
+            }
+          }
+        }
+        {
+          std::lock_guard lock(q_mutex);
+          returned_slots.insert(returned_slots.end(), local_copy.begin(),
+                                local_copy.end());
+        }
+        cv_io.notify_one();
+      }
+    });
+
+    std::vector<AsyncReadRequest> batch;
+    std::vector<AsyncReadCompletion> comps(buf_count);
+    std::vector<uint32_t> ready_copy;
+    batch.reserve(buf_count);
+    ready_copy.reserve(buf_count);
+
+    size_t idx = 0;
+    uint32_t inflight = 0;
+    platform::PlatformFile prev_file = platform::kInvalidFile;
+    uint64_t prev_end = 0;
+    uint64_t local_reads = 0;
+
+    while ((idx < list.size() || inflight > 0) &&
+           ok.load(std::memory_order_acquire)) {
+      {
+        std::unique_lock lock(q_mutex);
+        if (!returned_slots.empty()) {
+          free_slots.insert(free_slots.end(), returned_slots.begin(),
+                            returned_slots.end());
+          returned_slots.clear();
+        } else if (idx < list.size() && free_slots.empty() && inflight == 0) {
+          cv_io.wait(lock, [&] {
+            return !returned_slots.empty() ||
+                   !ok.load(std::memory_order_acquire);
+          });
+          free_slots.insert(free_slots.end(), returned_slots.begin(),
+                            returned_slots.end());
+          returned_slots.clear();
+        }
+      }
+      if (!ok.load(std::memory_order_acquire))
+        break;
+      batch.clear();
+      while (idx < list.size() && !free_slots.empty() && inflight < buf_count) {
+        const uint32_t s = free_slots.back();
+        const ReadTask* t = list[idx];
+        const uint64_t aligned_off = t->offset / kDirectAlign * kDirectAlign;
+        const uint64_t skip = t->offset - aligned_off;
+        const uint64_t need = skip + t->bytes;
+        const uint64_t len =
+            (need + kDirectAlign - 1) / kDirectAlign * kDirectAlign;
+        if (platform::FileValid(prev_file) && t->direct == prev_file &&
+            aligned_off > prev_end &&
+            aligned_off - prev_end <= kMaxBridgeBytes) {
+          const uint64_t bridge = std::min(aligned_off - prev_end, kReadBytes);
+          slots[s].task = nullptr;
+          slots[s].skip = 0;
+          slots[s].need = bridge;
+          slots[s].req_len = bridge;
+          slots[s].discard = true;
+          batch.push_back({t->direct, prev_end, static_cast<uint32_t>(bridge),
+                           slots[s].aligned_buf, s});
+          prev_end += bridge;
+        } else {
+          slots[s].task = t;
+          slots[s].skip = skip;
+          slots[s].need = need;
+          slots[s].req_len = len;
+          slots[s].discard = false;
+          batch.push_back({t->direct, aligned_off, static_cast<uint32_t>(len),
+                           slots[s].aligned_buf, s});
+          if (t->direct != prev_file || aligned_off + len > prev_end) {
+            prev_file = t->direct;
+            prev_end = aligned_off + len;
+          }
+          ++idx;
+        }
+        free_slots.pop_back();
+        ++inflight;
+      }
+      if (!batch.empty()) {
+        if (!reader->Submit(batch.data(),
+                            static_cast<uint32_t>(batch.size()))) {
+          ok.store(false, std::memory_order_release);
+          break;
+        }
+        DriveBeginBatch(drive, static_cast<uint32_t>(batch.size()));
+      }
+      if (inflight == 0)
+        continue;
+      const int got = reader->Wait(comps.data(), buf_count, 1);
+      if (got <= 0) {
+        ok.store(false, std::memory_order_release);
+        break;
+      }
+      uint64_t batch_bytes = 0;
+      ready_copy.clear();
+      for (int i = 0; i < got; ++i) {
+        const uint32_t s = static_cast<uint32_t>(comps[i].user_data);
+        SlotState& st = slots[s];
+        if (comps[i].result < static_cast<int64_t>(st.need)) {
+          ok.store(false, std::memory_order_release);
+          free_slots.push_back(s);
+        } else {
+          batch_bytes += st.req_len;
+          ++local_reads;
+          if (!st.discard && st.task && st.task->destination)
+            ready_copy.push_back(s);
+          else
+            free_slots.push_back(s);
+        }
+        --inflight;
+      }
+      DriveEndBatch(drive, batch_bytes, static_cast<uint32_t>(got));
+      if (!ready_copy.empty()) {
+        {
+          std::lock_guard lock(q_mutex);
+          copy_queue.insert(copy_queue.end(), ready_copy.begin(),
+                            ready_copy.end());
+        }
+        cv_copy.notify_one();
+      }
+    }
+    // Drain any in-flight io_uring reads before tearing down copy_thread/slots.
+    while (inflight > 0) {
+      const int got = reader->Wait(comps.data(), buf_count, 1);
+      if (got <= 0)
+        break;
+      inflight -= static_cast<uint32_t>(got);
+      DriveEndBatch(drive, 0, static_cast<uint32_t>(got));
+    }
+    {
+      std::lock_guard lock(q_mutex);
+      copy_stop = true;
+    }
+    cv_copy.notify_one();
+    copy_thread.join();
+    direct_reads_.fetch_add(local_reads);
+    return ok.load(std::memory_order_acquire);
+  }
+
+  void DriveBeginBatch(int drive, uint32_t count) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    drive_inflight_[drive] += count;
+  }
+  void DriveEndBatch(int drive, uint64_t bytes, uint32_t count) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    drive_inflight_[drive] -= count;
+    drive_stats_[drive].bytes += bytes;
+    drive_stats_[drive].reads += count;
+  }
+
   bool RunTask(const ReadTask& task, uint32_t index) {
     const uintptr_t raw = reinterpret_cast<uintptr_t>(buffers_[index]);
     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
                                               kDirectAlign * kDirectAlign);
     uint64_t skip = 0;
+    const uint8_t drive = DriveBegin(task.drive);
     const bool direct =
         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
     if (direct)
@@ -442,8 +904,11 @@ private:
       skip = 0;
       ++buffered_reads_;
     }
-    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
+    if (!direct && !read_all(task.file, buffer, task.bytes, task.offset)) {
+      DriveEnd(drive, 0);
       return false;
+    }
+    DriveEnd(drive, task.bytes);
     {
       // Device work of this thread's own: a remap barrier elsewhere waits
       // for it and holds the next upload back (RemapBarrier).
@@ -473,6 +938,7 @@ private:
       for (;;) {
         const ReadTask* task = nullptr;
         bool demand = false;
+        int demand_drive = -1;
         std::shared_ptr<PrefetchJob> coordinated;
         size_t coordinated_task = 0;
         {
@@ -480,7 +946,29 @@ private:
           if (stopping_)
             return;
           if (demand_ && demand_next_ < demand_->size()) {
-            task = &(*demand_)[demand_next_++];
+            if (demand_multi_) {
+              uint32_t best = 0;
+              float best_load = std::numeric_limits<float>::infinity();
+              float best_weight = -1.0f;
+              for (uint32_t d = 0; d < n_drives_; ++d) {
+                if (demand_head_[d] >= demand_queue_[d].size())
+                  continue;
+                const float load =
+                    static_cast<float>(demand_inflight_[d]) / drive_weight_[d];
+                if (load < best_load ||
+                    (load == best_load && drive_weight_[d] > best_weight)) {
+                  best = d;
+                  best_load = load;
+                  best_weight = drive_weight_[d];
+                }
+              }
+              task = &(*demand_)[demand_queue_[best][demand_head_[best]++]];
+              ++demand_inflight_[best];
+              demand_drive = static_cast<int>(best);
+            } else {
+              task = &(*demand_)[demand_next_];
+            }
+            ++demand_next_;
             demand = true;
           } else if (pf_run_ && pf_->coordinated &&
                      pf_next_ < pf_->tasks.size() &&
@@ -511,6 +999,8 @@ private:
           // phase, so their failure ends the evaluation like a demand read.
           if (!ok)
             phase_failed_.store(true);
+          if (demand_drive >= 0)
+            --demand_inflight_[demand_drive];
           ++demand_done_;
           if (PhaseDone())
             done_.notify_one();
@@ -534,11 +1024,21 @@ private:
   std::vector<std::thread> threads_;
   std::array<hipStream_t, kReadWorkers> streams_{};
   std::array<hipEvent_t, kReadWorkers> events_{};
+  static constexpr uint32_t kSeqSlots = 32;
+  uint32_t n_drives_ = 1;
+  std::array<float, kMaxDrives> drive_weight_{};
+  std::array<uint32_t, kMaxDrives> drive_seq_slots_{};
+  std::array<std::unique_ptr<AsyncReader>, kMaxDrives> seq_readers_{};
+  std::array<std::vector<uint8_t>, kMaxDrives> seq_arena_{};
   std::mutex mutex_;
   std::condition_variable start_, done_, pf_idle_;
   const std::vector<ReadTask>* demand_ = nullptr;
   size_t demand_next_ = 0;
   size_t demand_done_ = 0;  // the phase's tasks finished
+  std::array<std::vector<size_t>, kMaxDrives> demand_queue_;
+  std::array<size_t, kMaxDrives> demand_head_{};
+  std::array<uint32_t, kMaxDrives> demand_inflight_{};
+  bool demand_multi_ = false;
   std::atomic<bool> phase_failed_{false};
   std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
   bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
@@ -553,6 +1053,40 @@ private:
   bool stopping_ = false;
   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
   std::atomic<uint64_t> orphaned_{0};
+  std::mutex drive_mutex_;
+  uint32_t stats_n_drives_ = 1;
+  std::array<DriveStats, kMaxDrives> drive_stats_{};
+  std::array<uint32_t, kMaxDrives> drive_inflight_{};
+  std::chrono::steady_clock::time_point drive_last_ =
+      std::chrono::steady_clock::now();
+
+  void AdvanceDrives(std::chrono::steady_clock::time_point now) {
+    const auto dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - drive_last_)
+            .count());
+    for (uint32_t d = 0; d < stats_n_drives_; ++d)
+      if (drive_inflight_[d]) {
+        drive_stats_[d].busy_ns += dt;
+        drive_stats_[d].depth_ns += dt * drive_inflight_[d];
+      }
+    drive_last_ = now;
+  }
+  uint8_t DriveBegin(uint8_t drive) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    const uint8_t d = drive < stats_n_drives_ ? drive : 0;
+    ++drive_inflight_[d];
+    return d;
+  }
+  void DriveEnd(uint8_t drive, uint64_t bytes) {
+    std::lock_guard lock(drive_mutex_);
+    AdvanceDrives(std::chrono::steady_clock::now());
+    --drive_inflight_[drive];
+    drive_stats_[drive].bytes += bytes;
+    ++drive_stats_[drive].reads;
+  }
 };
 
 }  // namespace gufo::md41_store
+
+#endif  // GUFO_RUNTIME_HIP_EXPERT_STREAM_READ_POOL_HPP_

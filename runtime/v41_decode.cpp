@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -141,6 +142,14 @@ bool dequant_row(uint32_t type, const uint8_t* src, float* out, uint32_t n) {
   switch (type) {
     case DS41_TENSOR_F32:
       memcpy(out, src, n * sizeof(float));
+      return true;
+    case DS41_TENSOR_BF16:
+      for (uint32_t i = 0; i < n; i++)
+        out[i] = std::bit_cast<float>((uint32_t)read_u16(src + 2 * i) << 16);
+      return true;
+    case DS41_TENSOR_F16:
+      for (uint32_t i = 0; i < n; i++)
+        out[i] = half_to_float(read_u16(src + 2 * i));
       return true;
     case DS41_TENSOR_Q8_0:
       for (uint32_t b = 0; b < n / 32; b++, src += 34) {
@@ -1077,7 +1086,7 @@ bool grouped_vec_type(uint32_t type) {
  * Q8_0 q_b (k 1280) is faster with 4 at every verification width (1-16 rows:
  * 208-267 us against 215-275 us with 2); 8 wins one row but loses from 8. */
 int gemv_slices(uint32_t type, uint32_t rows, uint32_t k) {
-  if (type == DS41_TENSOR_Q8_0) {
+  if (type == DS41_TENSOR_Q8_0 || type == DS41_TENSOR_MXFP8) {
     if (k <= 2304)
       return 4;
     return 8;
@@ -1093,17 +1102,15 @@ int gemv_slices(uint32_t type, uint32_t rows, uint32_t k) {
 
 bool gemv_type(uint32_t type) {
   return type == DS41_TENSOR_Q5_K || type == DS41_TENSOR_Q6_K ||
-         type == DS41_TENSOR_Q8_0;
+         type == DS41_TENSOR_Q8_0 || type == DS41_TENSOR_MXFP8;
 }
 
-/* Batches of Q5_K, Q6_K and Q8_0 rows run on the FP16 matrix cores
+/* Batches of Q5_K, Q6_K, Q8_0 and MXFP8 rows run on the FP16 matrix cores
  * (md41_v41_dense_f16). */
 bool dense_f16(uint32_t type, uint32_t rows, uint32_t k, uint32_t n,
                bool half_block = false) {
-  return n > 8 &&
-         (type == DS41_TENSOR_Q5_K || type == DS41_TENSOR_Q6_K ||
-          type == DS41_TENSOR_Q8_0) &&
-         rows % (half_block ? 128 : 256) == 0 && k % 256 == 0;
+  return n > 8 && gemv_type(type) && rows % (half_block ? 128 : 256) == 0 &&
+         k % 256 == 0;
 }
 
 /* Whether out1 = W1 x and out2 = W2 x fit one md41_v41_dense_f16_pair launch.
@@ -1139,6 +1146,15 @@ bool linear_raw(uint32_t type, const void* p, uint32_t rows, uint32_t k,
     return false;
   switch (type) {
     case DS41_TENSOR_BF16:
+      /* A matrix past the 32 MiB last-level cache (a lossless build's output
+       * head) reads each weight once per batch: the per-row kernel would fetch
+       * it from memory again for every row. */
+      if (n <= decode_rows && k % 256 == 0 &&
+          (uint64_t)rows * k * sizeof(uint16_t) > 32u << 20)
+        return md41_v41_gemv(
+                   (int)type, p, x, out, rows, k, 0,
+                   gemv_slices(type, slice_rows ? slice_rows : rows, k), n, k,
+                   rows) == 0;
       /* Decode batches keep the per-row kernel: from 16 rows WMMA tiles take
        * over. */
       if (n > kDecodeRows && n <= decode_rows) {

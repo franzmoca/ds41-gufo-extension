@@ -1069,8 +1069,8 @@ static bool tensor_is_routed_down_type(uint32_t type) {
 /* Weight types the dense projections may use; the graph dispatches on them. */
 static bool tensor_is_dense_type(uint32_t type) {
   return type == DS41_TENSOR_Q8_0 || type == DS41_TENSOR_Q5_K ||
-         type == DS41_TENSOR_Q6_K || type == DS41_TENSOR_BF16 ||
-         type == DS41_TENSOR_F16;
+         type == DS41_TENSOR_Q6_K || type == DS41_TENSOR_MXFP8 ||
+         type == DS41_TENSOR_BF16 || type == DS41_TENSOR_F16;
 }
 
 uint64_t md41_routed_expert_row_bytes(const md41_tensor* t) {
@@ -2231,10 +2231,28 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
         *out = nullptr;
         return 1;
       }
-      const std::string tails = std::string(opt->model_path) + ".expert-tails";
       std::error_code exists_error;
-      if (std::filesystem::exists(tails, exists_error))
-        (void)md41_expert_store_attach_tails(e->expert_store, tails.c_str());
+      const std::string stripe0 =
+          std::string(opt->model_path) + ".expert-stripe.0";
+      if (std::filesystem::exists(stripe0, exists_error)) {
+        for (uint32_t i = 0; i < 8; ++i) {
+          const std::string stripe = std::string(opt->model_path) +
+                                     ".expert-stripe." + std::to_string(i);
+          if (!std::filesystem::exists(stripe, exists_error))
+            break;
+          (void)md41_expert_store_attach_stripe(e->expert_store,
+                                                stripe.c_str());
+        }
+      } else {
+        const std::string tails =
+            std::string(opt->model_path) + ".expert-tails";
+        if (std::filesystem::exists(tails, exists_error))
+          (void)md41_expert_store_attach_tails(e->expert_store, tails.c_str());
+        const std::string heads =
+            std::string(opt->model_path) + ".expert-heads";
+        if (std::filesystem::exists(heads, exists_error))
+          (void)md41_expert_store_attach_heads(e->expert_store, heads.c_str());
+      }
     }
 
     *out = e;
