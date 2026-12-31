@@ -176,6 +176,7 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E140](#e140--side-stream-mall-decode-weight-prefetch-and-dlc-expert-reads-rejected) | decode kernels | rejected | Ported upstream Inkling 2 / Qwen3.8 Flash-Next's side-stream MALL decode weight prefetch (`8` blocks touching up to `20 MiB` of `attn_output_a` before attention and `attn_q_a` + `attn_kv` + `12 MiB` of `attn_q_b` during MoE) paired with `raw_buffer_load` `DLC` (`kDlc = 4`) routed expert reads in `ds41_expert_gemv.hip.cpp`. Bit-exact (`15/15` tests, 12/12 SHA-256 identical replies), but AR greedy ABBA regressed across all workloads: chat `17.77 → 16.69` (−6.05%), code `19.15 → 18.14` (−5.32%), long `17.02 → 16.05 tok/s` (−5.71%). DS41's attention/indexer window is only 35–67 µs/layer (already overlapped by `mix_stream`) and routed experts already saturate DRAM (~200–220 GB/s), so side-stream prefetch competed for bandwidth and double-read weights. |
 | [E141](#e141--fused-decode-hc-expandcollapse-norm-and-bf16-routerroute-retained) | decode kernels | retained | Fused decode `hc_expand`/`hc_expand_sum` + `hc_collapse_norm` (`hc_expand_collapse_norm_kernel`, avoiding reading `h`/`h2` back and eliminating ~77 dependent launches/step) and fused BF16 router matvec + top-k route (`router_bf16_route_kernel`, 32 blocks × 384 threads with agent-fence last-block reduction, eliminating 40+ launches/step; ~117 launches/step removed total). Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies across AR and DSpark). Streamed `UD-IQ2_XXS` ABBA: AR greedy chat `17.73 → 17.82` (+0.55%), code `19.11 → 19.17` (+0.32%), long `16.94 → 17.02 tok/s` (+0.51%); DSpark greedy chat `21.74 → 21.75` (+0.05%), code `30.95 → 31.43` (+1.56%), long `27.80 → 27.88 tok/s` (+0.30%). |
 | [E142](#e142--read-ahead-1-row-q8_0-dense-gemv-retained) | decode kernels | retained | Added explicit `SplitRaw` load-ahead (`U = 4` plain, `U = 2` fused SwiGLU) to single-row (`kCols == 1`) `Q8_0` `gemv_kernel` in `ds41_gemv.hip.cpp`. Cold-DRAM `ds41_gemv_bench Q8_0`: `q_b` S4 `213.3 → 223.8` (+4.9%), `wo_b` S8 `218.5 → 223.8` (+2.4%), `sh_down` S2 `207.5 → 213.4` (+2.8%), `wo_a` S8 `218.6 → 219.7 GB/s`. Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies). Streamed `UD-IQ2_XXS` ABBA vs E141: AR greedy chat `17.67 → 17.96` (+1.66%), code `19.12 → 19.29` (+0.88%), long `17.06 → 17.07 tok/s` (+0.04%); DSpark greedy within policy variance (`chat` −0.25%, `code` +0.13%, `long` −0.77%). `Q6_K` `U = 2` regressed the 543 MB output head (`232.4 → 229.3 GB/s`) and `rope_tail_fp4` flipped a 1-ULP FP4 boundary on the 33K prompt under `-ffast-math`; neither was kept. |
+| [E143](#e143--halotq-expert-kernels-over-the-expert-stores-address-lists-retained) | decode and prefill kernels | retained, not wired in | HaloTQ expert kernels ported with per-expert address lists and split hit/miss launches. Bit-identical to the packed kernels. A layer's six experts for one token: 404 us at 2.5/2.5/4.0 bpw, 371 us at 3.0, against 528 us for MXFP4 and 267 us for IQ2_XXS; 4,096-token prompts are 17% slower than MXFP4 |
 
 ## Milestones
 
@@ -5796,6 +5797,61 @@ distribution while `Q4_M256` Markov proposals shift 22 seeded draws on near-ties
     boundary during the 33K-token `long` prefill under `-ffast-math`; dropped.
 - **Verification:** `15/15` `deepseek41flash.*` tests pass (`mmq_typed` confirms
   `n = 1` bit-identical to `n = 2..16`). Retained.
+
+
+## E143 — HaloTQ expert kernels over the expert store's address lists (retained)
+
+2026-12-31. `halotq/` holds the HaloTQ format and its kernels, ported from the
+Hy4.1 extension (`23f782d`). Not used by the engine yet.
+
+Changes to the routed kernels:
+
+- `HaloTqWeights::table`, a device array of each expert's codes, as the store's
+  `table[p]`. Row scales stay in one packed array in expert order.
+- `HaloTqMoePass`: `keep_skipped` leaves the rows of negative ids as they are,
+  and `input_ready` reuses the quantized input, so a batch can run its hits
+  while its misses are read.
+- `halotq.hip.cpp` is compiled without `-ffast-math`. With it, a 2-row dense
+  pass differed from two one-row passes in 1,233 of 8,192 outputs.
+
+Checks (`deepseek41multidrive.halotq_ops`): decode and prompt outputs match a
+CPU decoder within 0.2% of the row's RMS at gate/up/down 2.5/2.5/4.0 and
+3.0/3.0/3.0 bpw; a batch split into hits and misses over scattered experts
+equals one launch over packed experts bit for bit, for 1, 2, 3, 4, 6, 8 and 16
+tokens and a 200-token prompt. A separate comparison against the Hy4.1
+extension's compiled kernels found no differing output. 0 spills in all
+139 kernels.
+
+Speed (`md41_halotq_bench`), gate, up, SwiGLU and down of a layer, experts
+rotating through all 384 (cold DRAM), in us; the first column is MB per expert:
+
+| Format (gate/up/down bpw) | MB | 1 token | 2 | 3 | 4 | 6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HaloTQ 2.5/2.5/4.0 | 13.27 | 404 | 754 | 1013 | 1249 | 1713 |
+| HaloTQ 3.0/3.0/3.0 | 13.27 | 371 | 715 | 955 | 1184 | 1581 |
+| HaloTQ 3.5/3.5/3.5 | 15.48 | 480 | 850 | 1131 | 1411 | 1954 |
+| HaloTQ 4.0/4.0/4.0 | 17.69 | 491 | 807 | 1210 | 1505 | 2060 |
+| IQ2_XXS | 9.12 | 267 | 454 | 640 | 826 | 1203 |
+| MXFP4 | 18.80 | 528 | 889 | 1237 | 1590 | 2313 |
+
+Prompts, planning included, in ms per layer:
+
+| Format | 512 tokens | 4096 tokens |
+| --- | ---: | ---: |
+| HaloTQ 2.5/2.5/4.0 | 25.6 | 55.4 |
+| HaloTQ 3.0/3.0/3.0 | 23.7 | 55.7 |
+| HaloTQ 3.5/3.5/3.5 | 26.2 | 57.8 |
+| HaloTQ 4.0/4.0/4.0 | 29.1 | 56.8 |
+| IQ2_XXS | 18.6 | 48.0 |
+| MXFP4 | 36.4 | 47.6 |
+
+Choosing between the address list and the packed layout inside the kernel cost
+4% in the IQ2 kernels. Here a build that always reads the list was no faster
+(three alternating pairs, within 0.5%), so there is one kernel for both.
+
+Not covered: end-to-end speed, and one token at 2.5 and 3.0 bpw has no
+specialized decode loop as 4.0 has. 2.5/2.5/4.0 reads 197 GB/s and 3.0 reads
+214, for the same bytes.
 
 ## Backlog measurements without an E-number
 

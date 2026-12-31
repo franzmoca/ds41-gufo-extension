@@ -74,6 +74,7 @@ nix develop -c cmake --build build/ds41 --target deepseek41flash_probes
 | `ds41_load_probe` | Memory plan; `--decode IDS [--batch] [--score] [--out DIR]` teacher-forced logits or scores; `--spec-check`, `--joint-check`, `--replay-check`, `--dspark-dump` exactness checks |
 | `ds41_mmq_bench` | Batched kernels on synthetic or recorded routes (`--f16 1 --counts FILE`, `--dense`) |
 | `ds41_gemv_bench` | Single-token GEMVs against their references |
+| `md41_halotq_bench` | HaloTQ expert kernels against MXFP4 and IQ2_XXS, one token to a prompt |
 | `ds41_vision_probe` | Vision encoder dumps for `vision_reference.py` |
 
 A change that moves outputs is gated on the 3K teacher-forced logits of the build before

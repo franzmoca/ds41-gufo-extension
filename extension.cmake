@@ -94,6 +94,7 @@ gufo_extension_target(
 if(TARGET gufo_deepseek41multidrive_hip)
   gufo_extension_hip_sources(gufo_deepseek41multidrive_hip
     SOURCES
+      halotq/rocm/halotq.hip.cpp
       kernels/rocm/backend.hip.cpp
       kernels/rocm/ds41_expert_gemv.hip.cpp
       kernels/rocm/ds41_gemv.hip.cpp
@@ -107,6 +108,12 @@ if(TARGET gufo_deepseek41multidrive_hip)
       kernels/rocm/ds41_dense_f16.hip.cpp
       kernels/rocm/ds41_routed_f16.hip.cpp
   )
+  # HaloTQ's kernels give a row the same bits alone and in a batch, which
+  # -ffast-math breaks by reordering their sums.
+  set_source_files_properties(
+    "${GUFO_EXTENSION_BUILD_ROOT}/halotq/rocm/halotq.hip.cpp"
+    PROPERTIES COMPILE_OPTIONS
+    "${GUFO_CLANG_OPTION}-fno-fast-math;${GUFO_CLANG_OPTION}-ffp-contract=fast-honor-pragmas")
   target_compile_definitions(gufo_deepseek41multidrive_hip PRIVATE
     _GNU_SOURCE
     DS41_ROCM_BUILD=1)
@@ -206,7 +213,7 @@ _deepseek41multidrive_test(tokenizer "hip;tokenization"
 _deepseek41multidrive_test(checkpoint_size "hip;cache"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store expert_stream
-                      hc_state_pass head_screen mmq_typed)
+                      halotq_ops hc_state_pass head_screen mmq_typed)
   _deepseek41multidrive_test(${name} "hip;gpu;rdna35;quality;deepseek41multidrive-gpu"
     LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 endforeach()
@@ -227,7 +234,7 @@ endif()
 if(BUILD_TESTING AND ENGINE_ENABLE_HIP AND NOT TARGET deepseek41multidrive_probes)
   add_custom_target(deepseek41multidrive_probes)
 endif()
-foreach(name IN ITEMS load_probe f16_bench gemv_bench vision_probe)
+foreach(name IN ITEMS load_probe f16_bench gemv_bench halotq_bench vision_probe)
   gufo_extension_target(
     NAME deepseek41multidrive_${name}
     SOURCES tools/probe/${name}.cpp
