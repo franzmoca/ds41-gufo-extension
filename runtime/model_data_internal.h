@@ -39,7 +39,9 @@ inline constexpr uint32_t DS41_N_HC = 4;
 inline constexpr uint32_t DS41_N_HC_SINKHORN_ITER = 20;
 inline constexpr uint32_t DS41_MAX_DIMS = 8;
 inline constexpr uint32_t DS41_MAX_LAYER = DS41_N_LAYER;
-inline constexpr uint32_t DS41_MAX_SHARDS = 16;
+/* GGUF shards, and one .htq file per HaloTQ layer. */
+inline constexpr uint32_t DS41_MAX_GGUF_SHARDS = 16;
+inline constexpr uint32_t DS41_MAX_SHARDS = DS41_MAX_GGUF_SHARDS + DS41_N_LAYER;
 
 /* CSA2 cross-layer sharing: compressed KV and index keys come from the latest
  * KV source; top-k selections from the latest index source. */
@@ -127,6 +129,11 @@ struct md41_model {
   uint64_t max_tensor_bytes;
   md41_kv* kv;
   md41_tensor* tensors;
+  uint32_t halotq_layers;  // layers whose experts come from .htq files
+  char halotq_id[65];      // SHA-256 of their descriptions, or ""
+  /* Where such a layer's gate, up and down row scales ([expert][row] F32) are,
+   * as abs_offset, which names their codes. */
+  uint64_t halotq_scales[DS41_MAX_LAYER][3];
 };
 
 /* The host bytes at abs_offset, which lies inside one shard. */
@@ -176,6 +183,8 @@ struct md41_layer_weights {
   md41_tensor* ffn_gate_shexp;
   md41_tensor* ffn_up_shexp;
   md41_tensor* ffn_down_shexp;
+  /* HaloTQ layers: the device row scales of gate, up and down. */
+  const float* expert_scales[3];
 };
 
 struct md41_weights {
@@ -190,6 +199,7 @@ struct md41_weights {
    * (Unsloth stores the BF16 router widened) narrowed back, or NULL. The
    * F32 tensors then stay on the host. */
   uint16_t* router_bf16;
+  float* halotq_scales;  // the device allocation behind expert_scales
   /* Engram n-gram hash constants (metadata). Each head hashes into its own
    * bucket range of the shared table: head_offsets are absolute rows. */
   int32_t engram_token_map[DS41_N_VOCAB];
@@ -220,6 +230,14 @@ void* md41_xmalloc(size_t size);
 double md41_now_seconds(void);
 uint64_t md41_align_up(uint64_t value, uint64_t alignment);
 const char* md41_tensor_type_name(uint32_t type);
+/* Takes the routed experts of every layer that has a layer_NN.htq file in `dir`
+ * from that file: each becomes a shard of `m`, and its tensors name the file's
+ * codes. Checks sizes against layer_NN.meta.json, not the file's hash. Throws
+ * std::runtime_error for a file that does not fit the model. */
+void md41_model_add_halotq(md41_model* m, const std::string& dir);
+/* Device bytes of the HaloTQ layers' row scales, and their upload into `w`. */
+uint64_t md41_halotq_scale_bytes(const md41_weights* w);
+bool md41_halotq_upload_scales(md41_weights* w, const md41_model* m);
 uint64_t md41_routed_expert_row_bytes(const md41_tensor* tensor);
 /* Binds every tensor of the V4.1 layout in `m` into `w` and checks its type and
  * shape, throwing std::runtime_error for an unsupported or misshapen tensor.

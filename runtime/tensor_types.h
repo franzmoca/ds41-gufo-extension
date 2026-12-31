@@ -27,4 +27,20 @@ inline constexpr uint32_t DS41_TENSOR_MXFP4 = 39;
  * tells the two apart. */
 inline constexpr uint32_t DS41_TENSOR_MXFP8 = 43;
 
+/* HaloTQ experts, from .htq files beside the GGUF shards (runtime/halotq.cpp).
+ * No GGUF holds these ids: v in bits 4-7, the step bits in bits 0-3. */
+inline constexpr uint32_t DS41_TENSOR_HALOTQ = 0x48540000;
+inline constexpr uint32_t md41_halotq_type(int v, int step_bits) {
+  return DS41_TENSOR_HALOTQ | (uint32_t)v << 4 | (uint32_t)step_bits;
+}
+inline constexpr bool md41_type_is_halotq(uint32_t type) {
+  return (type & 0xffffff00u) == DS41_TENSOR_HALOTQ;
+}
+inline constexpr int md41_halotq_v(uint32_t type) {
+  return (int)(type >> 4 & 15u);
+}
+inline constexpr int md41_halotq_step_bits(uint32_t type) {
+  return (int)(type & 15u);
+}
+
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_RUNTIME_TENSOR_TYPES_H_

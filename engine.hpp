@@ -115,6 +115,8 @@ public:
   [[nodiscard]] bool IsStopToken(int token) const;
   [[nodiscard]] int VocabSize() const;
   [[nodiscard]] std::string ModelName() const;
+  /// Identifies the HaloTQ expert layers in use; empty without any.
+  [[nodiscard]] std::string HaloTqId() const;
   [[nodiscard]] std::uint32_t MaxContext() const noexcept;
   [[nodiscard]] bool HasDspark() const;
   /// Most prompt tokens one prefill batch evaluates beside other work.

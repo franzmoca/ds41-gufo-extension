@@ -299,6 +299,10 @@ int Model::VocabSize() const {
   return md41_engine_vocab_size(engine_);
 }
 
+std::string Model::HaloTqId() const {
+  return md41_engine_halotq_id(engine_);
+}
+
 std::string Model::ModelName() const {
   const char* name = md41_engine_model_name(engine_);
   return name != nullptr ? std::string(name) : std::string{};
@@ -363,7 +367,10 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
     };
     declare(DS41_LORA_ATTN_OUTPUT_B, layer.attn_output_b, 1);
     declare(DS41_LORA_FFN_DOWN_SHEXP, layer.ffn_down_shexp, 1);
-    declare(DS41_LORA_FFN_DOWN_EXPS, layer.ffn_down_exps, weights.n_expert);
+    // HaloTQ experts leave their down projection's input quantized, which the
+    // update cannot read.
+    if (!md41_type_is_halotq(layer.ffn_down_exps->type))
+      declare(DS41_LORA_FFN_DOWN_EXPS, layer.ffn_down_exps, weights.n_expert);
     declare(DS41_LORA_ENGRAM_KV, layer.engram_kv, 1);
   }
   return hip::RegisterDeviceLora(*lora_model_, path, "deepseek41", sites);

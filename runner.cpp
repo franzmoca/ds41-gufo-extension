@@ -102,7 +102,8 @@ constexpr std::string_view kPrefillPolicy = "decoder-swa-replay-140-per-pass";
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::string_view support_fingerprint,
     std::uint32_t max_context, std::uint32_t max_draft_tokens,
-    std::string_view prefill_policy, TemplateRelease release) {
+    std::string_view prefill_policy, TemplateRelease release,
+    std::string_view halotq_id) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "DeepSeek disk cache requires an artifact fingerprint");
@@ -131,6 +132,9 @@ std::vector<std::uint8_t> CompatibilityIdentity(
            << support_fingerprint << '\n'
            << "max_draft_tokens=" << max_draft_tokens << '\n'
            << "draft_policy=dspark-cost-v5-window128\n";
+  // The fingerprint above covers the GGUF shards, not the .htq files.
+  if (!halotq_id.empty())
+    identity << "halotq=" << halotq_id << '\n';
   const std::string canonical = identity.str();
   return {canonical.begin(), canonical.end()};
 }
@@ -609,7 +613,7 @@ public:
       component_identity_ = CompatibilityIdentity(
           artifact_fingerprint,
           use_dspark_ ? support_fingerprint : std::string{}, max_context_,
-          max_draft_tokens_, policy, release_);
+          max_draft_tokens_, policy, release_, model_->HaloTqId());
     } else {
       component_identity_ = ProcessIdentity(
           model_.get(), max_context_, use_dspark_, max_draft_tokens_, policy);

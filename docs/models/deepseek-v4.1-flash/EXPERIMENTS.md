@@ -177,6 +177,7 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E141](#e141--fused-decode-hc-expandcollapse-norm-and-bf16-routerroute-retained) | decode kernels | retained | Fused decode `hc_expand`/`hc_expand_sum` + `hc_collapse_norm` (`hc_expand_collapse_norm_kernel`, avoiding reading `h`/`h2` back and eliminating ~77 dependent launches/step) and fused BF16 router matvec + top-k route (`router_bf16_route_kernel`, 32 blocks × 384 threads with agent-fence last-block reduction, eliminating 40+ launches/step; ~117 launches/step removed total). Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies across AR and DSpark). Streamed `UD-IQ2_XXS` ABBA: AR greedy chat `17.73 → 17.82` (+0.55%), code `19.11 → 19.17` (+0.32%), long `16.94 → 17.02 tok/s` (+0.51%); DSpark greedy chat `21.74 → 21.75` (+0.05%), code `30.95 → 31.43` (+1.56%), long `27.80 → 27.88 tok/s` (+0.30%). |
 | [E142](#e142--read-ahead-1-row-q8_0-dense-gemv-retained) | decode kernels | retained | Added explicit `SplitRaw` load-ahead (`U = 4` plain, `U = 2` fused SwiGLU) to single-row (`kCols == 1`) `Q8_0` `gemv_kernel` in `ds41_gemv.hip.cpp`. Cold-DRAM `ds41_gemv_bench Q8_0`: `q_b` S4 `213.3 → 223.8` (+4.9%), `wo_b` S8 `218.5 → 223.8` (+2.4%), `sh_down` S2 `207.5 → 213.4` (+2.8%), `wo_a` S8 `218.6 → 219.7 GB/s`. Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies). Streamed `UD-IQ2_XXS` ABBA vs E141: AR greedy chat `17.67 → 17.96` (+1.66%), code `19.12 → 19.29` (+0.88%), long `17.06 → 17.07 tok/s` (+0.04%); DSpark greedy within policy variance (`chat` −0.25%, `code` +0.13%, `long` −0.77%). `Q6_K` `U = 2` regressed the 543 MB output head (`232.4 → 229.3 GB/s`) and `rope_tail_fp4` flipped a 1-ULP FP4 boundary on the 33K prompt under `-ffast-math`; neither was kept. |
 | [E143](#e143--halotq-expert-kernels-over-the-expert-stores-address-lists-retained) | decode and prefill kernels | retained, not wired in | HaloTQ expert kernels ported with per-expert address lists and split hit/miss launches. Bit-identical to the packed kernels. A layer's six experts for one token: 404 us at 2.5/2.5/4.0 bpw, 371 us at 3.0, against 528 us for MXFP4 and 267 us for IQ2_XXS; 4,096-token prompts are 17% slower than MXFP4 |
+| [E144](#e144--halotq-expert-layers-from-htq-files-one-token-retained) | loading and decode | retained, one token at a time | `layer_NN.htq` files beside the GGUF shards replace those layers' experts. With layer 5 of 40 from HaloTQ, layers 0-4 equal the plain build bit for bit, and an 80 GB and a 30 GB expert cache give the same bits. Batches are refused |
 
 ## Milestones
 
@@ -6119,3 +6120,32 @@ gate+up 31 MB in 180.8 µs (171 GB/s). The retuned decode kernels reach
 per-launch floor (85–96 µs across 13.8–22.7 MB). A plain read of the same
 six experts streams at 230–238 GB/s. Several `expert_group_kernel`
 variants used 256 VGPRs and spilled 80–540 bytes per lane to scratch.
+
+## E144 — HaloTQ expert layers from `.htq` files, one token (retained)
+
+2026-12-31. `runtime/halotq.cpp` takes the routed experts of every layer that
+has a `layer_NN.htq` and `layer_NN.meta.json` beside the GGUF shards from that
+file. Each file becomes a shard of the combined layout, so the expert store
+streams it unchanged. Row scales (15 MB a layer) stay on the device. Sizes,
+dimensions and the common recipe are checked at load, file hashes are not.
+
+`moe()` runs a HaloTQ layer with `HaloTqMoeDecode`, hits beside the reads and
+misses after them. Not supported yet, each with a message: batches (drafter,
+prompts), two ranks, resident experts. Adapters have no site for the down
+projection of such a layer. The disk cache's identity includes the layers'
+descriptions.
+
+Checks, `UD-Q4_K_XL` 1214 with layer 5 at 2.5/2.5/4.0 bpw, 120 tokens fed one
+at a time:
+
+- Layers 0-4 equal the plain build bit for bit. Layer 5's change to the hidden
+  state differs by 0.58% (squared, relative).
+- An 80 GB and a 30 GB expert cache (81% and 61% route hits) give the same bits
+  in all layers and logits over 40 tokens.
+- Seven experts decoded on the CPU against the GGUF's MXFP4 weights: relative
+  squared error 0.051-0.055 for gate and up, 0.006-0.007 for down, about 2
+  against a neighbouring expert.
+- KL to the plain build 0.062, `UD-IQ2_XXS` 0.138 on the same tokens. The first
+  20 tokens, raw text without a chat template, hold most of both.
+
+Stripe files don't match a mixed model, so its reads come from the shards.

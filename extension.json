@@ -190,6 +190,13 @@
       ],
       "role": "test"
     },
+    "deepseek41multidrive_halotq_loader_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "deepseek41multidrive_halotq_ops_test": {
       "requires": [
         "testing",

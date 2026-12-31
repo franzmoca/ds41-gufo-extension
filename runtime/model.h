@@ -255,6 +255,8 @@ bool md41_engine_fit_expert_cache(md41_engine* engine);
 int md41_engine_vocab_size(const md41_engine* engine);
 int md41_engine_think_end_token(const md41_engine* engine);
 const char* md41_engine_model_name(const md41_engine* engine);
+/* SHA-256 of the HaloTQ layers' descriptions, or "" without such layers. */
+const char* md41_engine_halotq_id(const md41_engine* engine);
 
 void md41_tokens_free(md41_tokens* tokens);
 /* `text` is `len` bytes and may hold NULs, which tokenize as bytes. */

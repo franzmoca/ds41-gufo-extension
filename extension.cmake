@@ -65,6 +65,7 @@ gufo_extension_target(
     continuation_adapter.cpp
     engine.cpp
     runtime/expert_store.cpp
+    runtime/halotq.cpp
     runtime/model_data.cpp
     runtime/sampling.cpp
     runtime/tokenizer.cpp
@@ -205,6 +206,8 @@ _deepseek41multidrive_test(tp_dspark "cpu;tp"
 _deepseek41multidrive_test(vision_prompt "hip;vision"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive)
 _deepseek41multidrive_test(gguf_loader "hip;gguf"
+  LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
+_deepseek41multidrive_test(halotq_loader "hip;halotq"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)
 _deepseek41multidrive_test(weights_layout "hip;gguf"
   LINK_LIBRARIES gufo_deepseek41multidrive_hip gufo_deepseek41multidrive gufo_ext_hip)

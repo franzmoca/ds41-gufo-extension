@@ -397,6 +397,8 @@ static const gguf_type_info* tensor_type(uint32_t type) {
 }
 
 const char* md41_tensor_type_name(uint32_t type) {
+  if (md41_type_is_halotq(type))
+    return "halotq";
   const gguf_type_info* info = tensor_type(type);
   return info ? info->name : "unknown";
 }
@@ -694,7 +696,7 @@ static std::vector<std::string> model_shard_paths(const char* path) {
   }
   const std::string count_text = first.substr(at + strlen(kSuffix), 5);
   const int count = atoi(count_text.c_str());
-  if (count < 1 || count > (int)DS41_MAX_SHARDS)
+  if (count < 1 || count > (int)DS41_MAX_GGUF_SHARDS)
     md41_die("unsupported GGUF shard count");
   std::vector<std::string> paths;
   for (int i = 1; i <= count; i++) {
@@ -1047,6 +1049,8 @@ static void tensor_expect_optional(const md41_tensor* t, uint32_t type,
 
 /* Routed gate and up types the batched FP16 expert kernels take. */
 static bool tensor_is_routed_gate_up_type(uint32_t type) {
+  if (md41_type_is_halotq(type))
+    return true;
   switch (type) {
     case DS41_TENSOR_IQ1_S:
     case DS41_TENSOR_IQ1_M:
@@ -1806,7 +1810,8 @@ static void engram_open(md41_engram_tables* e, const md41_weights* w,
   /* A build may link the Engram file another build published (they share
    * one table), whose split header names its own position; say so. */
   uint32_t engram_no = 0, engram_count = 0;
-  const uint32_t build_count = backbone->n_shards + 1;
+  const uint32_t build_count =
+      backbone->n_shards - backbone->halotq_layers + 1;
   if (model_get_u32(m, "split.no", &engram_no) &&
       model_get_u32(m, "split.count", &engram_count) &&
       (engram_count != build_count || engram_no != engram_index))
@@ -2062,6 +2067,11 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
     require_current_layout(e->model, opt->model_path);
     if (shards.size() == 1 && engram_path == shards[0])
       md41_die("the model path must be the first shard of a split build");
+    md41_model_add_halotq(
+        e->model,
+        std::filesystem::path(opt->model_path).parent_path().string());
+    if (e->model->halotq_layers != 0 && opt->tp)
+      throw std::runtime_error("HaloTQ layers do not run on two ranks");
     e->vocab = md41_vocab_create(e->model);
     config_validate_model(e->model);
     weights_bind(e->weights, e->model);
@@ -2160,9 +2170,11 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
             gufo::server::LogLevel::kInfo, "ds41", "%s",
             gufo::expert_stream::DescribeResidency(decision).c_str());
     }
+    if (e->model->halotq_layers != 0 && !streaming)
+      throw std::runtime_error("HaloTQ layers need streamed experts (--stream-experts)");
     if (streaming) {
       resident = model_resident_bytes(e->model, e->weights, streaming) + router_bytes +
-                 md41_engine_head_sketch_bytes(e);
+                 md41_engine_head_sketch_bytes(e) + md41_halotq_scale_bytes(e->weights);
     }
     if (streaming) {
       gufo::server::Logger::LogFormatted(
@@ -2178,6 +2190,12 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
     announce_need(e, *opt, resident, streaming);
     if (!upload_routers(e->weights, routers)) {
       fprintf(stderr, "ds41: failed to upload the BF16 routers\n");
+      md41_engine_close(e);
+      *out = NULL;
+      return 1;
+    }
+    if (!md41_halotq_upload_scales(e->weights, e->model)) {
+      fprintf(stderr, "ds41: failed to upload the HaloTQ row scales\n");
       md41_engine_close(e);
       *out = NULL;
       return 1;
@@ -2330,6 +2348,10 @@ int md41_engine_think_end_token(const md41_engine* e) {
   return e ? md41_vocab_think_end(e->vocab) : -1;
 }
 
+const char* md41_engine_halotq_id(const md41_engine* e) {
+  return e && e->model ? e->model->halotq_id : "";
+}
+
 const char* md41_engine_model_name(const md41_engine* e) {
   (void)e;
   return MD41_MODEL_SHAPE_NAME;
@@ -2346,6 +2368,8 @@ void md41_engine_close(md41_engine* e) {
   }
   if (e->weights && e->weights->router_bf16)
     (void)hipFree(e->weights->router_bf16);
+  if (e->weights && e->weights->halotq_scales)
+    (void)hipFree(e->weights->halotq_scales);
   md41_expert_store_log(e->expert_store);
   md41_expert_store_destroy(e->expert_store);
   weights_free(e->weights);

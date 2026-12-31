@@ -33,6 +33,7 @@
 #include "ds41_v41.h"
 #include "engram_row_cache.h"
 #include "expert_store.h"
+#include "halotq/rocm/halotq.hpp"
 #include "mmq/ds41_mmq.h"
 #include "model.h"
 #include "model_data_internal.h"
@@ -43,6 +44,8 @@
 #include "v41_dspark.h"
 
 namespace {
+
+namespace halotq = gufo::models::deepseek41_multidrive::halotq;
 
 constexpr uint32_t kHc = DS41_N_HC;
 constexpr uint32_t kDim = DS41_N_EMBD;
@@ -2402,6 +2405,34 @@ bool predict_first_layer(md41_decoder* d, uint32_t n) {
   return true;
 }
 
+/* The routed experts of a HaloTQ layer into down6, from the store's address
+ * lists: gate, up, SwiGLU and down for the slots of `ids`. Its input rows go
+ * through g6 and its SwiGLU rows through mid6 and u6, all unused beside it. */
+bool halotq_experts(md41_decoder* d, const md41_layer_weights* l,
+                    const void* const* tables, const int32_t* ids, uint32_t n,
+                    const halotq::rocm::HaloTqMoePass& pass) {
+  const md41_tensor* const tensors[] = {l->ffn_gate_exps, l->ffn_up_exps,
+                                        l->ffn_down_exps};
+  halotq::rocm::HaloTqWeights w[3];
+  for (int i = 0; i < 3; ++i) {
+    w[i].scales = l->expert_scales[i];
+    w[i].in = (uint32_t)tensors[i]->dim[0];
+    w[i].out = (uint32_t)tensors[i]->dim[1];
+    w[i].experts = (uint32_t)tensors[i]->dim[2];
+    w[i].v = md41_halotq_v(tensors[i]->type);
+    w[i].step_bits = md41_halotq_step_bits(tensors[i]->type);
+    w[i].table = static_cast<const uint32_t* const*>(tables[i]);
+  }
+  halotq::rocm::HaloTqScratch input;
+  input.xq = reinterpret_cast<uint32_t*>(d->g6);
+  input.xq_words = (uint64_t)n * (kDim / 4);
+  input.xs = d->g6 + input.xq_words;
+  input.xs_floats = (uint64_t)n * (kDim / 128);
+  return halotq::rocm::HaloTqMoeDecode(
+      w[0], w[1], w[2], d->xn, ids, d->route_w, kSwigluLimit, n,
+      DS41_N_EXPERT_USED, d->mid6, d->u6, d->down6, input, nullptr, pass);
+}
+
 bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
   const md41_weights* w = d->engine->weights;
   const md41_layer_weights* l = &w->layer[il];
@@ -2410,6 +2441,11 @@ bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
   const int up_type = (int)l->ffn_up_exps->type;
   const int down_type = (int)l->ffn_down_exps->type;
   const int rows = (int)n * used;
+  const bool halotq_layer = md41_type_is_halotq(l->ffn_gate_exps->type);
+  if (halotq_layer && n != 1) {
+    fprintf(stderr, "ds41: HaloTQ layers run one token at a time so far\n");
+    return false;
+  }
   /* A TP2 rank computes its rows of every expert: ff of the intermediate
    * rows (gate, up) and dim_out of the output rows (down). Its SwiGLU rows
    * land packed in its scratch (mid, or mid16_own as FP16) and the pair
@@ -2606,7 +2642,14 @@ bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
     if (w.d->engine->tp)
       return true;
     if (!info || !info->hit_ids || info->miss_rows == 0 ||
-        info->miss_rows == info->rows || !w.fused || !(w.f16 || w.small))
+        info->miss_rows == info->rows)
+      return true;
+    if (md41_type_is_halotq((uint32_t)w.gate_type)) {
+      w.info = *info;
+      w.gate_up_done = w.down_done = true;
+      return halotq_experts(w.d, w.layer, info->table, info->hit_ids, w.n, {});
+    }
+    if (!w.fused || !(w.f16 || w.small))
       return true;
     w.info = *info;
     w.gate_up_done = true;
@@ -2741,6 +2784,14 @@ bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
   }
   if (!gate || !up || !down)
     return false;
+  /* The shared expert ran beside the reads, and no adapter has factors for a
+   * HaloTQ layer's experts (Model::RegisterLora). */
+  if (halotq_layer) {
+    const void* const tables[] = {gate, up, down};
+    return halotq_experts(
+        d, l, tables, work.gate_up_done ? work.info.miss_ids : d->route_ids, n,
+        {.input_ready = work.gate_up_done, .keep_skipped = work.gate_up_done});
+  }
   /* The streamed tables map each expert index to its device weights; the
    * resident path passes packed tensor bases instead. */
   const void* const* gate_table =
