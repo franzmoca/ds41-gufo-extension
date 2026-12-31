@@ -58,7 +58,7 @@ struct Fixture {
   md41_model model{};
 
   explicit Fixture(const fs::path& where) : dir(where) {
-    names.reserve(std::size_t{DS41_N_LAYER} * 3);
+    names.reserve(std::size_t{DS41_N_LAYER} * 3 + 3);
     for (uint32_t il = 0; il < DS41_N_LAYER; ++il)
       for (const Part& p : Layout()) {
         names.push_back("blk." + std::to_string(il) + ".ffn_" + p.name +
@@ -87,6 +87,47 @@ struct Fixture {
     }
   }
 };
+
+/// Adds the GGUF's attention tensors of layer `il` and writes their .htq file.
+void WriteAttention(Fixture& f, uint32_t il, const char* recipe) {
+  struct {
+    const char* name;
+    uint64_t in, out;
+  } const parts[] = {{"attn_q_b", 1280, 32768},
+                     {"attn_output_a", 4096, 8192},
+                     {"attn_output_b", 8192, 5120}};
+  uint64_t at = 0;
+  std::string text;
+  for (const auto& p : parts) {
+    f.names.push_back("blk." + std::to_string(il) + "." + p.name + ".weight");
+    md41_tensor t{};
+    t.name = {f.names.back().data(), f.names.back().size()};
+    t.type = DS41_TENSOR_Q8_0;
+    t.ndim = 2;
+    t.dim[0] = p.in;
+    t.dim[1] = p.out;
+    f.tensors.push_back(t);
+    const uint64_t codes = p.in * p.out * 5 / 8;
+    text += std::string(at == 0 ? "" : ", ") + "\"" + f.names.back() +
+            "\": {\"v\": 1, \"step_bits\": 5, \"experts\": 1, \"out\": " +
+            std::to_string(p.out) + ", \"in\": " + std::to_string(p.in) +
+            ", \"codes_offset\": " + std::to_string(at) +
+            ", \"codes_bytes\": " + std::to_string(codes) +
+            ", \"scales_offset\": " + std::to_string(at + codes) +
+            ", \"scales_bytes\": " + std::to_string(p.out * 4) + "}";
+    at += codes + p.out * 4;
+  }
+  f.model.tensors = f.tensors.data();
+  f.model.n_tensors = f.tensors.size();
+  char stem[24];
+  std::snprintf(stem, sizeof(stem), "layer_%02u_attn", il);
+  const fs::path file = f.dir / (std::string(stem) + ".htq");
+  std::ofstream(file).close();
+  fs::resize_file(file, at);
+  std::ofstream(f.dir / (std::string(stem) + ".meta.json"))
+      << "{\"shard_bytes\": " << at << ", \"recipe_sha256\": \"" << recipe
+      << "\", \"tensors\": {" << text << "}}";
+}
 
 /// Writes layer `il` as a sparse file; `change` edits the description.
 void Write(const fs::path& dir, uint32_t il,
@@ -188,6 +229,28 @@ int main() {
                    piece.bytes % 4096 == 0,
                at + " streams from its own file");
       }
+  }
+  {
+    Fixture f(fresh("attention"));
+    Write(f.dir, 5);
+    WriteAttention(f, 5, "r1");
+    const std::string error = Add(f);
+    Expect(error.empty(), "a layer with attention loads: " + error);
+    Expect(f.model.halotq_layers == 1 && f.model.halotq_attention_layers == 1 &&
+               f.model.halotq_files == 2 && f.model.n_shards == 2,
+           "experts and attention count apart");
+    const md41_tensor& t = f.tensors[f.tensors.size() - 2];
+    Expect(t.type == md41_halotq_type(1, 5) && t.bytes == 20971520 &&
+               t.abs_offset == f.model.shard_offset[1] + 26345472 &&
+               f.model.halotq_attention_scales[5][1] == t.abs_offset + t.bytes,
+           "attn_output_a points at its codes and row scales");
+  }
+  {
+    Fixture f(fresh("attention_recipe"));
+    Write(f.dir, 5);
+    WriteAttention(f, 5, "r2");
+    Expect(Add(f).find("another recipe") != std::string::npos,
+           "attention of another recipe is refused");
   }
   const auto refuses = [&](const char* name, const char* says, uint32_t il,
                            const std::function<void(std::string&)>& change) {

@@ -1168,6 +1168,15 @@ static void tensor_expect_dense(const md41_tensor* t, uint32_t ndim,
     tensor_reject(t, "has an unsupported dense weight type");
 }
 
+/* The three attention matrices a layer_NN_attn.htq may replace. */
+static void tensor_expect_attention(const md41_tensor* t, uint32_t ndim,
+                                    uint64_t d0, uint64_t d1) {
+  if (md41_type_is_halotq(t->type))
+    tensor_expect_dims(t, ndim, d0, d1, 0);
+  else
+    tensor_expect_dense(t, ndim, d0, d1);
+}
+
 static void tensor_expect_routed_expert(const md41_tensor* t, uint64_t d0,
                                         uint64_t d1, uint64_t experts,
                                         bool down) {
@@ -1205,12 +1214,12 @@ static void weights_validate_layout(const md41_weights* w) {
     tensor_expect(l->attn_norm, DS41_TENSOR_F32, 1, DS41_N_EMBD);
     tensor_expect_dense(l->attn_q_a, 2, DS41_N_EMBD, DS41_N_LORA_Q);
     tensor_expect(l->attn_q_a_norm, DS41_TENSOR_F32, 1, DS41_N_LORA_Q);
-    tensor_expect_dense(l->attn_q_b, 2, DS41_N_LORA_Q, q_dim);
+    tensor_expect_attention(l->attn_q_b, 2, DS41_N_LORA_Q, q_dim);
     tensor_expect_dense(l->attn_kv, 2, DS41_N_EMBD, DS41_N_HEAD_DIM);
     tensor_expect(l->attn_kv_a_norm, DS41_TENSOR_F32, 1, DS41_N_HEAD_DIM);
     tensor_expect(l->attn_sinks, DS41_TENSOR_F32, 1, DS41_N_HEAD);
-    tensor_expect_dense(l->attn_output_a, 2, group_dim, out_low_dim);
-    tensor_expect_dense(l->attn_output_b, 2, out_low_dim, DS41_N_EMBD);
+    tensor_expect_attention(l->attn_output_a, 2, group_dim, out_low_dim);
+    tensor_expect_attention(l->attn_output_b, 2, out_low_dim, DS41_N_EMBD);
 
     if (md41_layer_is_kv_source(il)) {
       tensor_expect_dense(l->attn_compressor_kv, 2, DS41_N_EMBD,
@@ -1810,8 +1819,7 @@ static void engram_open(md41_engram_tables* e, const md41_weights* w,
   /* A build may link the Engram file another build published (they share
    * one table), whose split header names its own position; say so. */
   uint32_t engram_no = 0, engram_count = 0;
-  const uint32_t build_count =
-      backbone->n_shards - backbone->halotq_layers + 1;
+  const uint32_t build_count = backbone->n_shards - backbone->halotq_files + 1;
   if (model_get_u32(m, "split.no", &engram_no) &&
       model_get_u32(m, "split.count", &engram_count) &&
       (engram_count != build_count || engram_no != engram_index))
@@ -2070,7 +2078,7 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
     md41_model_add_halotq(
         e->model,
         std::filesystem::path(opt->model_path).parent_path().string());
-    if (e->model->halotq_layers != 0 && opt->tp)
+    if (e->model->halotq_files != 0 && opt->tp)
       throw std::runtime_error("HaloTQ layers do not run on two ranks");
     e->vocab = md41_vocab_create(e->model);
     config_validate_model(e->model);
@@ -2170,7 +2178,7 @@ int md41_engine_open(md41_engine** out, const md41_engine_options* opt) {
             gufo::server::LogLevel::kInfo, "ds41", "%s",
             gufo::expert_stream::DescribeResidency(decision).c_str());
     }
-    if (e->model->halotq_layers != 0 && !streaming)
+    if (e->model->halotq_files != 0 && !streaming)
       throw std::runtime_error("HaloTQ layers need streamed experts (--stream-experts)");
     if (streaming) {
       resident = model_resident_bytes(e->model, e->weights, streaming) + router_bytes +

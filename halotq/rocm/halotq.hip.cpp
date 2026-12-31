@@ -3959,6 +3959,92 @@ bool HaloTqDensePair(const HaloTqWeights& w1, float* y1,
                      stream, nullptr, nullptr, /*input_ready=*/true);
 }
 
+namespace {
+
+// The routed plan of a grouped linear, where slot s = row * groups + group:
+// every group's rows in order, in tiles of 128.
+__global__ void GroupedPlanKernel(std::int32_t* __restrict__ d_rows,
+                                  std::int32_t* __restrict__ d_bounds,
+                                  std::int32_t* __restrict__ d_tiles, int rows,
+                                  int groups) {
+  const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < rows * groups)
+    d_rows[i] = (i % rows) * groups + i / rows;
+  if (i <= groups)
+    d_bounds[i] = i * rows;
+  const int per_group = (rows + 127) / 128;
+  if (i < per_group * groups)
+    d_tiles[i] = (i / per_group) | ((i % per_group) << 16);
+}
+
+std::size_t GroupedPlanInts(std::uint32_t rows, std::uint32_t groups) noexcept {
+  return static_cast<std::size_t>(rows) * groups + groups + 1U +
+         static_cast<std::size_t>((rows + 127U) / 128U) * groups;
+}
+
+}  // namespace
+
+std::size_t HaloTqGroupedWords(const HaloTqWeights& w, std::uint32_t rows,
+                               bool batched) noexcept {
+  return static_cast<std::size_t>(rows) * w.experts * (w.in / 4U) +
+         (batched || rows > 16U ? GroupedPlanInts(rows, w.experts)
+                                : kMoeVerifyTableWords);
+}
+
+bool HaloTqGrouped(const HaloTqWeights& w, const float* x, float* y,
+                   std::uint32_t rows, bool batched, const std::int32_t* ids,
+                   const HaloTqScratch& scratch, hipStream_t stream) {
+  if (!w.codes || !w.scales || !ValidMode(w.v, w.step_bits) || rows == 0 ||
+      rows > 65535U * 128U || w.experts == 0 || w.experts > 16U ||
+      (w.out % 256) != 0 || (w.in % 128) != 0 ||
+      scratch.xq_words < HaloTqGroupedWords(w, rows, batched))
+    return false;
+  const std::uint32_t slots = rows * w.experts;
+  if (!HaloTqQuantizeInput(x, nullptr, slots, w.in, scratch, stream))
+    return false;
+  const auto* x_i8 = reinterpret_cast<const std::int8_t*>(scratch.xq);
+  u32* const behind = scratch.xq + static_cast<std::size_t>(slots) * (w.in / 4U);
+  const int out = static_cast<int>(w.out), in = static_cast<int>(w.in);
+  bool ok = false;
+  if (batched || rows > 16U) {
+    auto* const d_rows = reinterpret_cast<std::int32_t*>(behind);
+    std::int32_t* const d_bounds = d_rows + slots;
+    std::int32_t* const d_tiles = d_bounds + w.experts + 1U;
+    const std::uint32_t tiles = (rows + 127U) / 128U * w.experts;
+    GroupedPlanKernel<<<(slots + 1U + 255U) / 256U, 256, 0, stream>>>(
+        d_rows, d_bounds, d_tiles, static_cast<int>(rows),
+        static_cast<int>(w.experts));
+    if (hipGetLastError() != hipSuccess)
+      return false;
+    ok = DispatchMode(w.v, w.step_bits, [&]<int V, int StepBits>() {
+      HaloTqRoutedSingleWmmaKernel<V, StepBits>
+          <<<dim3(w.out / 256U, tiles), 512, 0, stream>>>(
+              x_i8, scratch.xs, w.codes, nullptr, w.scales, d_rows, d_bounds,
+              d_tiles, y, out, in, 1);
+    });
+  } else if (rows == 1U) {
+    ok = DispatchMode(w.v, w.step_bits, [&]<int V, int StepBits>() {
+      HaloTqMoeSingle2TileKernel<V, StepBits>
+          <<<dim3(w.out / 128U, slots), 128, 0, stream>>>(
+              w.codes, nullptr, w.scales, ids, scratch.xq, scratch.xs, y, out,
+              in, 1, static_cast<int>(w.experts), false);
+    });
+  } else {
+    auto* const tbl = reinterpret_cast<MoeVerifyGroupTable*>(behind);
+    GroupVerifySlotsKernel<<<1, 256, 0, stream>>>(
+        ids, static_cast<int>(slots), static_cast<int>(w.experts), 16, tbl,
+        nullptr, out);
+    if (hipGetLastError() != hipSuccess)
+      return false;
+    ok = DispatchMode(w.v, w.step_bits, [&]<int V, int StepBits>() {
+      HaloTqMoeSingleWmma2TileKernel<V, StepBits, true>
+          <<<dim3(w.out / 128U, w.experts), 128, 0, stream>>>(
+              w.codes, nullptr, w.scales, tbl, x_i8, scratch.xs, y, out, in, 1);
+    });
+  }
+  return ok && hipGetLastError() == hipSuccess;
+}
+
 std::size_t HaloTqMoeDecodeWords(std::uint32_t n, std::uint32_t used,
                                  std::uint32_t in, std::uint32_t mid) noexcept {
   return std::max(static_cast<std::size_t>(n) * (in / 4U),

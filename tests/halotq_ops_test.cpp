@@ -1129,6 +1129,88 @@ void TestSplitPass(rocm::HaloTqScratch& sc, hipStream_t st, const char* label,
   FreeWeights(d);
 }
 
+// A grouped linear equals its groups run one by one, and a row of a small batch
+// the same row alone, bit for bit.
+void TestGrouped(hipStream_t st) {
+  constexpr std::uint32_t kGroups = 8, kIn = 4096, kOut = 1024, kRows = 300;
+  std::mt19937 rng(77);
+  std::normal_distribution<float> nd;
+  const std::size_t words = gufo::models::deepseek41_multidrive::halotq::ExpertCodeWords(1, 5, kOut, kIn);
+  std::vector<std::uint32_t> codes(words * kGroups);
+  for (auto& c : codes) c = rng();
+  std::vector<float> scales(kGroups * kOut), x(std::size_t{kRows} * kGroups * kIn);
+  for (auto& v : scales) v = 0.001F * (1.0F + std::fabs(nd(rng)));
+  for (auto& v : x) v = nd(rng);
+  std::vector<std::int32_t> ids(16 * kGroups);
+  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int>(i % kGroups);
+  const std::size_t out = std::size_t{kRows} * kGroups * kOut;
+  std::uint32_t* dc = nullptr;
+  float *ds = nullptr, *dx = nullptr, *dy = nullptr;
+  std::int32_t* di = nullptr;
+  CHECK_HIP(hipMalloc(&dc, codes.size() * 4));
+  CHECK_HIP(hipMalloc(&ds, scales.size() * 4));
+  CHECK_HIP(hipMalloc(&dx, x.size() * 4));
+  CHECK_HIP(hipMalloc(&dy, out * 4));
+  CHECK_HIP(hipMalloc(&di, ids.size() * 4));
+  CHECK_HIP(hipMemcpy(dc, codes.data(), codes.size() * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(ds, scales.data(), scales.size() * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+  CHECK_HIP(hipMemcpy(di, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+  rocm::HaloTqScratch big{};
+  big.xq_words = std::size_t{kRows} * kGroups * kIn / 4 + 16384;
+  big.xs_floats = std::size_t{kRows} * kGroups * kIn / 128;
+  CHECK_HIP(hipMalloc(&big.xq, big.xq_words * 4));
+  CHECK_HIP(hipMalloc(&big.xs, big.xs_floats * 4));
+  const rocm::HaloTqWeights w{dc, ds, kIn, kOut, kGroups, 1, 5};
+  auto run = [&](std::uint32_t first, std::uint32_t n, bool batched) {
+    std::vector<float> y(std::size_t{n} * kGroups * kOut);
+    CHECK_HIP(hipMemsetAsync(dy, 0x4B, y.size() * 4, st));
+    CHECK(rocm::HaloTqGrouped(w, dx + std::size_t{first} * kGroups * kIn, dy, n,
+                              batched, di, big, st),
+          "grouped launch failed");
+    CHECK_HIP(hipStreamSynchronize(st));
+    CHECK_HIP(hipMemcpy(y.data(), dy, y.size() * 4, hipMemcpyDeviceToHost));
+    return y;
+  };
+  const std::size_t row = std::size_t{kGroups} * kOut;
+  const std::vector<float> prompt = run(0, kRows, true);
+  for (const std::uint32_t n : {2U, 3U, 4U, 8U, 16U}) {
+    const std::vector<float> y = run(0, n, false);
+    for (std::uint32_t r = 0; r < n; ++r)
+      CHECK(std::memcmp(run(r, 1, false).data(), y.data() + r * row, row * 4) == 0,
+            "a grouped row depends on its batch");
+  }
+  // Against the CPU decoder, both for one row and inside the prompt batch.
+  std::vector<std::int8_t> q(std::size_t{kOut} * kIn);
+  double worst = 0;
+  for (std::uint32_t g = 0; g < kGroups; ++g) {
+    gufo::models::deepseek41_multidrive::halotq::HostDecodeRunGroupInt8(codes.data() + g * words, kOut, kIn, 1, 5, q.data());
+    for (const std::uint32_t r : {0U, 129U, kRows - 1U}) {
+      std::vector<float> xr(x.begin() + (std::size_t{r} * kGroups + g) * kIn,
+                            x.begin() + (std::size_t{r} * kGroups + g + 1) * kIn);
+      for (std::uint32_t j = 0; j < kIn; j += 128) gufo::models::deepseek41_multidrive::halotq::HostWht128InPlace(&xr[j]);
+      const std::vector<float> one = run(r, 1, false);
+      double e1 = 0, e2 = 0, ref = 0;
+      for (std::uint32_t o = 0; o < kOut; ++o) {
+        double v = 0;
+        for (std::uint32_t j = 0; j < kIn; ++j)
+          v += static_cast<double>(q[std::size_t{o} * kIn + j]) * xr[j];
+        v *= scales[g * kOut + o];
+        const double a = one[g * kOut + o] - v,
+                     b = prompt[r * row + g * kOut + o] - v;
+        e1 += a * a, e2 += b * b, ref += v * v;
+      }
+      worst = std::max({worst, std::sqrt(e1 / ref), std::sqrt(e2 / ref)});
+    }
+  }
+  std::printf("  grouped 8 x 1024 x 4096 [1D_5]: rows exact, CPU rel %.5f\n", worst);
+  CHECK(worst < 0.02, "grouped output differs from the CPU decoder");
+  for (void* p : {static_cast<void*>(dc), static_cast<void*>(ds), static_cast<void*>(dx),
+                  static_cast<void*>(dy), static_cast<void*>(di), static_cast<void*>(big.xq),
+                  static_cast<void*>(big.xs)})
+    CHECK_HIP(hipFree(p));
+}
+
 }  // namespace
 
 int main() {
@@ -1154,6 +1236,7 @@ int main() {
   TestDenseMode(1, 5, sc, st);
   TestDenseMode(1, 5, sc, st, 256, 1024);   // Split-K GEMV/Verify + 128x64 Prefill (wo shape)
   TestDenseMode(1, 5, sc, st, 8192, 256);   // Standard GEMV/Verify + 128x256 Prefill (qb shape)
+  TestGrouped(st);
   TestDenseRow16vs17Guard(sc, st);
   TestDense256x128SplitDecode(sc, st);
   TestDenseSigmoidAndHalfSlotSum(sc, st);

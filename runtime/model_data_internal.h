@@ -41,7 +41,8 @@ inline constexpr uint32_t DS41_MAX_DIMS = 8;
 inline constexpr uint32_t DS41_MAX_LAYER = DS41_N_LAYER;
 /* GGUF shards, and one .htq file per HaloTQ layer. */
 inline constexpr uint32_t DS41_MAX_GGUF_SHARDS = 16;
-inline constexpr uint32_t DS41_MAX_SHARDS = DS41_MAX_GGUF_SHARDS + DS41_N_LAYER;
+inline constexpr uint32_t DS41_MAX_SHARDS =
+    DS41_MAX_GGUF_SHARDS + 2 * DS41_N_LAYER;
 
 /* CSA2 cross-layer sharing: compressed KV and index keys come from the latest
  * KV source; top-k selections from the latest index source. */
@@ -130,10 +131,14 @@ struct md41_model {
   md41_kv* kv;
   md41_tensor* tensors;
   uint32_t halotq_layers;  // layers whose experts come from .htq files
+  uint32_t halotq_attention_layers;  // the same for their attention
+  uint32_t halotq_files;             // .htq shards, behind the GGUF's
   char halotq_id[65];      // SHA-256 of their descriptions, or ""
   /* Where such a layer's gate, up and down row scales ([expert][row] F32) are,
    * as abs_offset, which names their codes. */
   uint64_t halotq_scales[DS41_MAX_LAYER][3];
+  /* And those of attn_q_b, attn_output_a and attn_output_b. */
+  uint64_t halotq_attention_scales[DS41_MAX_LAYER][3];
 };
 
 /* The host bytes at abs_offset, which lies inside one shard. */
@@ -185,6 +190,8 @@ struct md41_layer_weights {
   md41_tensor* ffn_down_shexp;
   /* HaloTQ layers: the device row scales of gate, up and down. */
   const float* expert_scales[3];
+  /* The same of attn_q_b, attn_output_a and attn_output_b. */
+  const float* attention_scales[3];
 };
 
 struct md41_weights {
@@ -199,7 +206,8 @@ struct md41_weights {
    * (Unsloth stores the BF16 router widened) narrowed back, or NULL. The
    * F32 tensors then stay on the host. */
   uint16_t* router_bf16;
-  float* halotq_scales;  // the device allocation behind expert_scales
+  float* halotq_scales;  // the device allocation behind the HaloTQ row scales
+  const int32_t* halotq_groups;  // i % 8 at i < 128, behind them
   /* Engram n-gram hash constants (metadata). Each head hashes into its own
    * bucket range of the shared table: head_offsets are absolute rows. */
   int32_t engram_token_map[DS41_N_VOCAB];
@@ -236,7 +244,7 @@ const char* md41_tensor_type_name(uint32_t type);
  * std::runtime_error for a file that does not fit the model. */
 void md41_model_add_halotq(md41_model* m, const std::string& dir);
 /* Device bytes of the HaloTQ layers' row scales, and their upload into `w`. */
-uint64_t md41_halotq_scale_bytes(const md41_weights* w);
+uint64_t md41_halotq_scale_bytes(md41_weights* w);
 bool md41_halotq_upload_scales(md41_weights* w, const md41_model* m);
 uint64_t md41_routed_expert_row_bytes(const md41_tensor* tensor);
 /* Binds every tensor of the V4.1 layout in `m` into `w` and checks its type and

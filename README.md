@@ -99,6 +99,23 @@ The log should name every stripe:
 No such lines means the built-in engine is running, or the links are missing. While
 serving, the log also reports each drive's read speed and how busy it was.
 
+## HaloTQ layers
+
+Put these beside the GGUF shards, as files or links:
+
+| Files | Replace |
+|---|---|
+| `layer_NN.htq` and `layer_NN.meta.json` | The routed experts of layer NN |
+| `layer_NN_attn.htq` and `layer_NN_attn.meta.json` | `attn_q_b`, `attn_output_a` and `attn_output_b` of layer NN |
+
+- **Any layer without a file keeps its GGUF weights.** The log says how many layers
+  use HaloTQ.
+- **All files must come from one recipe.** A file that doesn't fit is refused.
+- **Pack new stripes** after adding or removing expert files, with the same command as
+  above. The `.htq` files must stay beside the GGUF, because the stripes hold no row
+  scales. Attention files don't affect the stripes.
+- **Needs `--stream-experts`.** Two PCs aren't supported.
+
 ## Choosing the split
 
 - **Measure each drive** with direct reads: `fio --name=r --filename=FILE --readonly

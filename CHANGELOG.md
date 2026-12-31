@@ -12,6 +12,9 @@ Needs a Gufo with the expert cache interface (`gufo::ext::ExpertCache`).
 * **Breaking:** removed `--adapter`, `--adapter-scale`, `--exact-prefill` and the
   ISTA, `IQ1` and expert-pruned builds. LoRA adapters load with Gufo's `--lora`.
 * **Several drives:** streamed experts can be split over up to eight drives.
+* **HaloTQ layers:** `layer_NN.htq` files beside the GGUF replace those layers'
+  experts, `layer_NN_attn.htq` files their three large attention matrices
+  ([README](README.md#halotq-layers)). They need `--stream-experts`.
 * The engine is Gufo's DeepSeek V4.1 engine at `696492c49`.
 
 ## 0.7.0 (2026-12-02)

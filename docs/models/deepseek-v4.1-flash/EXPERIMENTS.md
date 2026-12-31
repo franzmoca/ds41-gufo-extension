@@ -179,6 +179,7 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E143](#e143--halotq-expert-kernels-over-the-expert-stores-address-lists-retained) | decode and prefill kernels | retained, not wired in | HaloTQ expert kernels ported with per-expert address lists and split hit/miss launches. Bit-identical to the packed kernels. A layer's six experts for one token: 404 us at 2.5/2.5/4.0 bpw, 371 us at 3.0, against 528 us for MXFP4 and 267 us for IQ2_XXS; 4,096-token prompts are 17% slower than MXFP4 |
 | [E144](#e144--halotq-expert-layers-from-htq-files-one-token-retained) | loading and decode | retained, one token at a time | `layer_NN.htq` files beside the GGUF shards replace those layers' experts. With layer 5 of 40 from HaloTQ, layers 0-4 equal the plain build bit for bit, and an 80 GB and a 30 GB expert cache give the same bits. Batches are refused |
 | [E145](#e145--halotq-batches-prompts-and-stripes-retained) | decode, prompts and stripes | retained | HaloTQ layers run batches and prompts. Drafter on and off give the same 96 tokens, batches of 2 and 4 the bits of one-token decode, and a 5,000-token prompt shows no NLL difference to MXFP4. `pack_expert_tails.py` packs `.htq` layers |
+| [E146](#e146--halotq-attention-matrices-retained) | attention | retained, speed not measured | `layer_NN_attn.htq` replaces `attn_q_b`, `attn_output_a` and `attn_output_b` with 5 bpw matrices (2.9 GB instead of 5.0 GB as `Q8_0`). Batches and drafts keep one-token decode's bits, and one layer changes a 5,000-token prompt's NLL by +0.0001 |
 
 ## Milestones
 
@@ -6173,3 +6174,25 @@ Checks, `UD-Q4_K_XL` 1214 with layer 5 at 2.5/2.5/4.0 bpw, 60 GB expert cache:
   projections equal the source bytes.
 
 Speed was not measured: the mixed model reads from one drive.
+
+## E146 — HaloTQ attention matrices (retained)
+
+2026-12-31. A `layer_NN_attn.htq` beside the GGUF replaces the layer's three
+large attention matrices. They are resident, like the tensors they replace.
+`attn_q_b` and `attn_output_b` run `HaloTqDense`. `attn_output_a` is eight
+1024 x 4096 matrices, which run as eight experts in one launch
+(`HaloTqGrouped`). The quantized inputs take the buffers that are idle there:
+`o` before the attention, `q` after it.
+
+Checks, `UD-Q4_K_XL` 1214 with layer 5's experts and attention from HaloTQ:
+
+- `HaloTqGrouped` on random data: rows of a batch up to 16 equal the same rows
+  alone, 0.8% from the CPU decoder (8-bit inputs).
+- Layers 0-4 equal the build without the attention file bit for bit.
+- `--spec-check` at widths 4 and 2: every kept row equals one-token decode.
+  `--dspark-generate 96`: identical.
+- 5,000-token prompt: NLL +0.0001 against the original attention (95% interval
+  -0.0053 to +0.0047) and -0.0007 against the plain build (-0.0069 to +0.0046).
+
+Prompts take the FP32 attention path: the FP16 query path needs an FP16 `q_b`
+kernel. The cost is not measured.

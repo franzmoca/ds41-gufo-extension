@@ -1201,6 +1201,35 @@ bool linear(const md41_decoder* d, const md41_tensor* w, const float* x,
                     n, d->decode_rows, (uint32_t)md41_tensor_full_rows(w));
 }
 
+/* A resident HaloTQ matrix. */
+halotq::rocm::HaloTqWeights halotq_matrix(const md41_decoder* d,
+                                          const md41_tensor* t,
+                                          const float* scales) {
+  halotq::rocm::HaloTqWeights w;
+  w.codes = static_cast<const uint32_t*>(dev(d, t));
+  w.scales = scales;
+  w.in = (uint32_t)t->dim[0];
+  w.out = (uint32_t)t->dim[1];
+  w.v = md41_halotq_v(t->type);
+  w.step_bits = md41_halotq_step_bits(t->type);
+  return w;
+}
+
+/* linear() for a HaloTQ matrix; `scratch` takes n rows of its input as int8
+ * and their scales. */
+bool halotq_linear(const md41_decoder* d, const md41_tensor* t,
+                   const float* scales, const float* x, float* out, uint32_t n,
+                   float* scratch) {
+  const halotq::rocm::HaloTqWeights w = halotq_matrix(d, t, scales);
+  halotq::rocm::HaloTqScratch input;
+  input.xq = reinterpret_cast<uint32_t*>(scratch);
+  input.xq_words = (uint64_t)n * (w.in / 4);
+  input.xs = scratch + input.xq_words;
+  input.xs_floats = (uint64_t)n * (w.in / 128);
+  return halotq::rocm::HaloTqDense(w, x, nullptr, out, nullptr, n,
+                                   n > d->decode_rows, input, nullptr);
+}
+
 /* out1 = W1 x and out2 = W2 x; FP16 batches of one type take one launch. */
 bool linear_pair(const md41_decoder* d, const md41_tensor* w1, float* out1,
                  const md41_tensor* w2, float* out2, const float* x,
@@ -1784,7 +1813,9 @@ bool attention(md41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
                                     qb_rows, n, qb_k, 1,
                                     DS41_V41_DENSE_X_HALF |
                                         (q_rope ? DS41_V41_DENSE_OUT_QROPE : 0))
-           : !linear(d, wqb, d->qr, d->q, n))
+      : md41_type_is_halotq(wqb->type)
+          ? !halotq_linear(d, wqb, l->attention_scales[0], d->qr, d->q, n, d->o)
+          : !linear(d, wqb, d->qr, d->q, n))
     return false;
 
   if (ratio && md41_layer_is_kv_source(il)) {
@@ -1991,6 +2022,24 @@ bool attention(md41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
     return ok && (!tp || tp_gather(d, out, d->attn_out, n, kDim,
                                    md41_tp_split::kDimRows, sizeof(float)));
   };
+  if (md41_type_is_halotq(wo_a->type)) {
+    /* q has been read by now and takes the quantized inputs. */
+    halotq::rocm::HaloTqWeights w =
+        halotq_matrix(d, wo_a, l->attention_scales[1]);
+    w.out = DS41_N_LORA_O;
+    w.experts = groups;
+    const bool batched = n > d->decode_rows;
+    halotq::rocm::HaloTqScratch input;
+    input.xq = reinterpret_cast<uint32_t*>(d->q);
+    input.xq_words = halotq::rocm::HaloTqGroupedWords(w, n, batched);
+    input.xs = d->q + input.xq_words;
+    input.xs_floats = (uint64_t)n * groups * (kGroupDim / 128);
+    return halotq::rocm::HaloTqGrouped(w, d->o, d->oa, n, batched,
+                                       d->engine->weights->halotq_groups, input,
+                                       nullptr) &&
+           halotq_linear(d, wo_b, l->attention_scales[2], d->oa, d->attn_out, n,
+                         d->q);
+  }
   const uint64_t group_bytes = wo_a->bytes / groups;
   const uint8_t* wo_a_dev = (const uint8_t*)dev(d, wo_a);
   if (!wo_a_dev)

@@ -75,6 +75,21 @@ struct HaloTqScratch {
     const float* x_f32, const __half* x_f16, std::uint32_t rows, bool batched,
     const HaloTqScratch& scratch, hipStream_t stream);
 
+/// Words of `scratch.xq` HaloTqGrouped needs for `rows` rows.
+[[nodiscard]] std::size_t HaloTqGroupedWords(const HaloTqWeights& w,
+                                             std::uint32_t rows,
+                                             bool batched) noexcept;
+
+/// Grouped linear: w.experts matrices back to back, matrix g mapping slice g
+/// of every row, x[rows][groups][in] -> y[rows][groups][out]. `ids` is a device
+/// array of 16 * groups numbers, i % groups at i. Rows of a batch of up to 16
+/// equal the same rows alone; `batched` takes the prompt tiles at any size.
+[[nodiscard]] bool HaloTqGrouped(const HaloTqWeights& w, const float* x,
+                                 float* y, std::uint32_t rows, bool batched,
+                                 const std::int32_t* ids,
+                                 const HaloTqScratch& scratch,
+                                 hipStream_t stream);
+
 /// How a MoE launch fits into a batch split over two of them: first the
 /// experts in memory while the others are read, then the rest. Each launch
 /// gets ids with the other's slots as -1.
