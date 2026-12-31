@@ -178,6 +178,7 @@ Measurements first recorded in the backlog, without an E-number, are in
 | [E142](#e142--read-ahead-1-row-q8_0-dense-gemv-retained) | decode kernels | retained | Added explicit `SplitRaw` load-ahead (`U = 4` plain, `U = 2` fused SwiGLU) to single-row (`kCols == 1`) `Q8_0` `gemv_kernel` in `ds41_gemv.hip.cpp`. Cold-DRAM `ds41_gemv_bench Q8_0`: `q_b` S4 `213.3 → 223.8` (+4.9%), `wo_b` S8 `218.5 → 223.8` (+2.4%), `sh_down` S2 `207.5 → 213.4` (+2.8%), `wo_a` S8 `218.6 → 219.7 GB/s`. Bit-exact (`15/15` tests, 24/24 SHA-256 identical replies). Streamed `UD-IQ2_XXS` ABBA vs E141: AR greedy chat `17.67 → 17.96` (+1.66%), code `19.12 → 19.29` (+0.88%), long `17.06 → 17.07 tok/s` (+0.04%); DSpark greedy within policy variance (`chat` −0.25%, `code` +0.13%, `long` −0.77%). `Q6_K` `U = 2` regressed the 543 MB output head (`232.4 → 229.3 GB/s`) and `rope_tail_fp4` flipped a 1-ULP FP4 boundary on the 33K prompt under `-ffast-math`; neither was kept. |
 | [E143](#e143--halotq-expert-kernels-over-the-expert-stores-address-lists-retained) | decode and prefill kernels | retained, not wired in | HaloTQ expert kernels ported with per-expert address lists and split hit/miss launches. Bit-identical to the packed kernels. A layer's six experts for one token: 404 us at 2.5/2.5/4.0 bpw, 371 us at 3.0, against 528 us for MXFP4 and 267 us for IQ2_XXS; 4,096-token prompts are 17% slower than MXFP4 |
 | [E144](#e144--halotq-expert-layers-from-htq-files-one-token-retained) | loading and decode | retained, one token at a time | `layer_NN.htq` files beside the GGUF shards replace those layers' experts. With layer 5 of 40 from HaloTQ, layers 0-4 equal the plain build bit for bit, and an 80 GB and a 30 GB expert cache give the same bits. Batches are refused |
+| [E145](#e145--halotq-batches-prompts-and-stripes-retained) | decode, prompts and stripes | retained | HaloTQ layers run batches and prompts. Drafter on and off give the same 96 tokens, batches of 2 and 4 the bits of one-token decode, and a 5,000-token prompt shows no NLL difference to MXFP4. `pack_expert_tails.py` packs `.htq` layers |
 
 ## Milestones
 
@@ -6130,8 +6131,8 @@ streams it unchanged. Row scales (15 MB a layer) stay on the device. Sizes,
 dimensions and the common recipe are checked at load, file hashes are not.
 
 `moe()` runs a HaloTQ layer with `HaloTqMoeDecode`, hits beside the reads and
-misses after them. Not supported yet, each with a message: batches (drafter,
-prompts), two ranks, resident experts. Adapters have no site for the down
+misses after them. Not supported, each with a message: two ranks,
+resident experts, and batches until E145. Adapters have no site for the down
 projection of such a layer. The disk cache's identity includes the layers'
 descriptions.
 
@@ -6149,3 +6150,26 @@ at a time:
   20 tokens, raw text without a chat template, hold most of both.
 
 Stripe files don't match a mixed model, so its reads come from the shards.
+
+## E145 — HaloTQ batches, prompts and stripes (retained)
+
+2026-12-31. Batches up to the decode width group their slots by expert
+(`HaloTqMoeDecode`), longer ones take the routed plan with 128-slot tiles
+(`HaloTqMoePrefill`). Both split into hits beside the reads and misses after
+them. Gate and up must have one size, checked at load.
+`tools/ds41/pack_expert_tails.py` takes a layer's experts from its `.htq` file
+like the engine; the stripe format is unchanged and row scales are not packed.
+
+Checks, `UD-Q4_K_XL` 1214 with layer 5 at 2.5/2.5/4.0 bpw, 60 GB expert cache:
+
+- `--spec-check 4` at widths 4 and 2: all kept rows equal between passes and to
+  one-token decode, bit for bit (10 and 6 rows).
+- `--dspark-generate 96`: identical to one-token decode.
+- 120-token prompt against one-token decode: KL 0.049, the plain build 0.045.
+- 5,000-token prompt: NLL 2.3749 against 2.3758, paired difference -0.0009
+  (95% interval -0.0071 to +0.0053, blocks of 50). Wide rows: the same top-1
+  everywhere.
+- Stripes of layers 5 (HaloTQ) and 6 (MXFP4) in four files: all 2,304 expert
+  projections equal the source bytes.
+
+Speed was not measured: the mixed model reads from one drive.

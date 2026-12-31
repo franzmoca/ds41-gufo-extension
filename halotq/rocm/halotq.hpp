@@ -83,6 +83,13 @@ struct HaloTqMoePass {
   bool keep_skipped{false};  ///< leave the rows of negative ids as they are
 };
 
+/// Words of `HaloTqScratch::xq` HaloTqMoeDecode needs to group the slots of
+/// n <= 16 tokens by expert; with fewer it decodes each slot by itself.
+[[nodiscard]] std::size_t HaloTqMoeDecodeWords(std::uint32_t n,
+                                               std::uint32_t used,
+                                               std::uint32_t in,
+                                               std::uint32_t mid) noexcept;
+
 /// Routed MoE decode/verify (n <= 16 tokens, slots = n * used).
 /// Computes gate_exps + up_exps -> SwiGLU(route_w, limit) -> down_exps.
 /// Writes `out_slots[slots][down.out]`.

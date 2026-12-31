@@ -150,6 +150,11 @@ void md41_model_add_halotq(md41_model* m, const std::string& dir) {
       m->halotq_scales[il][part] =
           Replace(m, name, *entry, path, m->shard_offset[s], m->shard_size[s]);
     }
+    /* The kernels run gate and up in one pass over one quantized input. */
+    const std::string stem_name = "blk." + std::to_string(il) + ".ffn_";
+    if (Find(m, stem_name + "gate_exps.weight")->type !=
+        Find(m, stem_name + "up_exps.weight")->type)
+      Reject(path, "gate and up have different sizes");
     descriptions += text;
     ++m->halotq_layers;
   }

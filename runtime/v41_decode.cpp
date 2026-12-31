@@ -2407,7 +2407,9 @@ bool predict_first_layer(md41_decoder* d, uint32_t n) {
 
 /* The routed experts of a HaloTQ layer into down6, from the store's address
  * lists: gate, up, SwiGLU and down for the slots of `ids`. Its input rows go
- * through g6 and its SwiGLU rows through mid6 and u6, all unused beside it. */
+ * through g6 and its SwiGLU rows through mid6 and u6, all unused beside it.
+ * Decode-sized batches group their slots by expert, longer ones take the
+ * routed plan, whose tiles hold 128 slots for HaloTQ. */
 bool halotq_experts(md41_decoder* d, const md41_layer_weights* l,
                     const void* const* tables, const int32_t* ids, uint32_t n,
                     const halotq::rocm::HaloTqMoePass& pass) {
@@ -2425,12 +2427,32 @@ bool halotq_experts(md41_decoder* d, const md41_layer_weights* l,
   }
   halotq::rocm::HaloTqScratch input;
   input.xq = reinterpret_cast<uint32_t*>(d->g6);
-  input.xq_words = (uint64_t)n * (kDim / 4);
+  const bool grouped = n <= d->decode_rows;
+  input.xq_words = grouped ? halotq::rocm::HaloTqMoeDecodeWords(
+                                 n, DS41_N_EXPERT_USED, kDim, DS41_N_FF_EXP)
+                           : (uint64_t)n * (kDim / 4);
   input.xs = d->g6 + input.xq_words;
   input.xs_floats = (uint64_t)n * (kDim / 128);
-  return halotq::rocm::HaloTqMoeDecode(
-      w[0], w[1], w[2], d->xn, ids, d->route_w, kSwigluLimit, n,
-      DS41_N_EXPERT_USED, d->mid6, d->u6, d->down6, input, nullptr, pass);
+  if (grouped)
+    return halotq::rocm::HaloTqMoeDecode(
+        w[0], w[1], w[2], d->xn, ids, d->route_w, kSwigluLimit, n,
+        DS41_N_EXPERT_USED, d->mid6, d->u6, d->down6, input, nullptr, pass);
+  constexpr uint32_t kTileSlots = 128;
+  const uint32_t rows = n * DS41_N_EXPERT_USED;
+  int32_t* const plan_rows = d->routed_plan;
+  int32_t* const plan_bounds = plan_rows + rows;
+  int32_t* const plan_tiles = plan_bounds + n_expert(d) + 1;
+  if (md41_v41_routed_plan_device(ids, rows, n_expert(d), plan_rows,
+                                  plan_bounds, plan_tiles, kTileSlots) ||
+      (!pass.input_ready && !halotq::rocm::HaloTqQuantizeInput(
+                                d->xn, nullptr, n, kDim, input, nullptr)))
+    return false;
+  return halotq::rocm::HaloTqMoePrefill(
+      w[0], w[1], w[2], nullptr, plan_rows, plan_bounds, plan_tiles,
+      std::min<uint32_t>(rows, rows / kTileSlots + n_expert(d)), d->route_w,
+      kSwigluLimit, n, DS41_N_EXPERT_USED, d->u6, d->mid6, d->down6, input,
+      nullptr, nullptr,
+      {.input_ready = true, .keep_skipped = pass.keep_skipped});
 }
 
 bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
@@ -2442,10 +2464,6 @@ bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
   const int down_type = (int)l->ffn_down_exps->type;
   const int rows = (int)n * used;
   const bool halotq_layer = md41_type_is_halotq(l->ffn_gate_exps->type);
-  if (halotq_layer && n != 1) {
-    fprintf(stderr, "ds41: HaloTQ layers run one token at a time so far\n");
-    return false;
-  }
   /* A TP2 rank computes its rows of every expert: ff of the intermediate
    * rows (gate, up) and dim_out of the output rows (down). Its SwiGLU rows
    * land packed in its scratch (mid, or mid16_own as FP16) and the pair
@@ -2470,7 +2488,7 @@ bool moe(md41_decoder* d, uint32_t il, uint32_t n) {
   const bool grouped =
       n > 1 && n <= d->decode_rows && expert_block_bytes(gate_type) &&
       expert_block_bytes(up_type) && expert_block_bytes(down_type);
-  const bool small = n == 1 || grouped;
+  const bool small = n == 1 || grouped || (halotq_layer && n <= d->decode_rows);
   const bool fused_router = w->router_bf16 && n <= d->decode_rows &&
                             n <= DS41_V41_ROUTER_FUSED_MAX_TOKENS &&
                             d->image_runs.empty();

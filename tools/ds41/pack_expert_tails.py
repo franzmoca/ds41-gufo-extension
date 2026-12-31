@@ -15,6 +15,9 @@ three tails are stored next to each other, each padded to 4 KiB, so direct
 I/O reads one contiguous record. On btrfs the file is created without
 copy-on-write (which also disables compression), as direct I/O needs.
 
+Layers with a layer_NN.htq and layer_NN.meta.json beside the GGUF take their
+experts from that file, as in the engine.
+
 Layout (little endian):
   header (8 KiB): magic "GUFOETL1", u32 version, u32 layers, u32 experts,
     u32 head share in millionths, then per shard
@@ -28,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 import argparse
 import fcntl
 import hashlib
+import json
 import mmap
 import os
 from pathlib import Path
@@ -85,6 +89,30 @@ def expert_spans(paths: list[Path]):
     if len(counts) != 1:
         raise SystemExit("every expert tensor needs the same expert count")
     return spans, counts.pop()
+
+
+def add_halotq(first: Path, paths: list[Path], spans: dict, n_expert: int) -> int:
+    """Points the layers with a layer_NN.htq beside the GGUF at that file, as the engine does; returns their number.
+
+    The files join `paths` in layer order. Row scales are not packed: the engine keeps them in memory.
+    """
+    found = 0
+    for layer in sorted(spans):
+        path = first.with_name(f"layer_{layer:02d}.htq")
+        if not path.exists():
+            continue
+        tensors = json.loads(path.with_suffix(".meta.json").read_text())["tensors"]
+        size = path.stat().st_size
+        for p, part in enumerate(PROJ):
+            name = f"blk.{layer}.ffn_{part}_exps.weight"
+            entry = tensors[name]
+            offset, total = entry["codes_offset"], entry["codes_bytes"]
+            if entry["experts"] != n_expert or total % n_expert or offset % ALIGN or offset + total > size:
+                raise SystemExit(f"{path}: {name} does not fit this model")
+            spans[layer][p] = (len(paths), offset, total // n_expert)
+        paths.append(path)
+        found += 1
+    return found
 
 
 def pad(n: int) -> int:
@@ -476,6 +504,9 @@ def main() -> int:
     args = parser.parse_args()
     paths = shards(args.model)
     spans, n_expert = expert_spans(paths)
+    halotq = add_halotq(args.model, paths, spans, n_expert)
+    if halotq:
+        print(f"HaloTQ experts in {halotq} of {len(spans)} layers")
     layers = sorted(spans)
     if layers != list(range(N_LAYER)):
         raise SystemExit(f"expected expert layers 0-{N_LAYER - 1}")

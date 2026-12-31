@@ -3959,6 +3959,13 @@ bool HaloTqDensePair(const HaloTqWeights& w1, float* y1,
                      stream, nullptr, nullptr, /*input_ready=*/true);
 }
 
+std::size_t HaloTqMoeDecodeWords(std::uint32_t n, std::uint32_t used,
+                                 std::uint32_t in, std::uint32_t mid) noexcept {
+  return std::max(static_cast<std::size_t>(n) * (in / 4U),
+                  static_cast<std::size_t>(n) * used * (mid / 4U)) +
+         kMoeVerifyTableWords;
+}
+
 bool HaloTqMoeDecode(const HaloTqWeights& gate_w, const HaloTqWeights& up_w,
                      const HaloTqWeights& down_w, const float* latent,
                      const std::int32_t* ids, const float* route_w, float limit,
